@@ -1,0 +1,15 @@
+/target
+**/*.cubin
+**/*.ptx
+**/*.kvd
+**/*.safetensors
+*.log
+benchmarks/*
+!benchmarks/bench_600w_qwen4_final.txt
+adapters/
+bench_*.json
+council-r3/
+COUNCIL-R3-DECISIONS.md
+autoresearch/
+.venv/
+ref/

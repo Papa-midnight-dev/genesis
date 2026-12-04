@@ -1,0 +1,192 @@
+# Qwen4-GENESIS Final Post-QA 600W Verification Benchmarks
+# Date: 2026-12-05T07:17:00+10:00
+# GPU: NVIDIA GeForce RTX 5090, 600.00 W, 3315 MHz, 14751 MHz, 615.78.08
+
+================================================================================
+[1/4] genesis bench --qwen4 --spec --drafter dflash2 --steps 256 --spec-1m
+================================================================================
+
+=== Qwen4-GENESIS Phase 4B Speculative Benchmark (drafter=dflash2, layout=layout-b, kv=fp4, hot_vocab=98304, adaptive_w=true, max_seq=1048576) ===
+2026-12-04T21:17:29.225164Z  INFO genesis_cuda::qwen4_engine: Qwen4Engine loaded in 28.47s: weights=19.143 GiB, state=6.048 GiB, scratch=1.595 GiB, layout=LayoutB (hc_bf16=false), kv=fp4_e4m3_block16
+  Target VRAM: weights=19.143 GiB, state=6.048 GiB, scratch=1.595 GiB
+
+--- Target Graphed PDL Verify Latency (ctx=4096) ---
+  W= 1 (greedy ):  3.406 ms/verify |   293.6 tok/s @ 100% acc | nodes=640
+  W= 4 (greedy ):  4.607 ms/verify |   868.3 tok/s @ 100% acc | nodes=640
+  W= 6 (greedy ):  5.535 ms/verify |  1083.9 tok/s @ 100% acc | nodes=640
+  W= 8 (greedy ):  6.391 ms/verify |  1251.7 tok/s @ 100% acc | nodes=640
+  W= 8 (sampled):  6.475 ms/verify |  1235.4 tok/s @ 100% acc | nodes=641
+  W=16 (greedy ): 10.650 ms/verify |  1502.4 tok/s @ 100% acc | nodes=640
+
+--- W=1 Plain Graphed Decode Baseline (256 tokens/domain) ---
+  Math       | W=1 Plain |   371.1 tok/s |   2.70 ms/tok | gen=256
+  Code       | W=1 Plain |   371.2 tok/s |   2.69 ms/tok | gen=256
+  Reasoning  | W=1 Plain |   372.8 tok/s |   2.68 ms/tok | gen=256
+  Prose      | W=1 Plain |   372.3 tok/s |   2.69 ms/tok | gen=256
+  Struct     | W=1 Plain |   370.9 tok/s |   2.70 ms/tok | gen=256
+  Mean W=1 Plain: 371.7 tok/s
+2026-12-04T21:17:36.719019Z  INFO genesis_cuda::qwen4_dflash2: Qwen4DFlash2Drafter (4/6-NVFP4) loaded in 0.78s: vram=0.517 GiB, hot_vocab=98304 (full=248320), causal=true, SWA=2048
+
+  DFlash2 VRAM: 0.517 GiB (hot_vocab=98304, adaptive_w=true)
+
+--- DFlash 2 Greedy (T=0, adaptive W<=8, hot_vocab=98304) ---
+  Math       |   761.2 tok/s | AL= 5.31 | verify= 6.00ms draft=0.78ms commit=0.06ms | rounds=49 | W1-verify=BIT-EXACT
+  Code       |   512.3 tok/s | AL= 3.31 | verify= 5.64ms draft=0.77ms commit=0.05ms | rounds=77
+  Reasoning  |   543.8 tok/s | AL= 3.52 | verify= 5.60ms draft=0.78ms commit=0.05ms | rounds=73
+  Prose      |   449.2 tok/s | AL= 2.81 | verify= 5.41ms draft=0.77ms commit=0.05ms | rounds=91
+  Struct     |   735.5 tok/s | AL= 5.02 | verify= 5.96ms draft=0.79ms commit=0.05ms | rounds=51
+  Mean DFlash2 Greedy: 600.4 tok/s | Mean AL=3.99
+
+--- DFlash 2 Sampled (T=0.8, top_p=0.95, Exact 0.0000-TVD BlockVerify) ---
+  Math       |   728.1 tok/s | AL= 5.33 | verify= 6.30ms draft=0.80ms | gen=256
+  Code       |   395.0 tok/s | AL= 2.84 | verify= 6.34ms draft=0.77ms | gen=256
+  Reasoning  |   469.4 tok/s | AL= 3.36 | verify= 6.31ms draft=0.78ms | gen=256
+  Prose      |   431.0 tok/s | AL= 3.07 | verify= 6.30ms draft=0.77ms | gen=256
+  Struct     |   874.3 tok/s | AL= 6.32 | verify= 6.27ms draft=0.79ms | gen=256
+  Mean DFlash2 Sampled (Thinking T=0.8): 579.6 tok/s | Mean AL=4.18
+
+--- DFlash 2 Direct / Non-Thinking Greedy (T=0, hot_vocab=98304) ---
+  Math       |   678.7 tok/s | AL= 4.71 | verify= 5.99ms draft=0.79ms commit=0.05ms | gen=256
+  Code       |   589.3 tok/s | AL= 3.98 | verify= 5.82ms draft=0.78ms commit=0.05ms | gen=256
+  Dialogue   |   371.1 tok/s | AL= 2.20 | verify= 5.10ms draft=0.77ms commit=0.05ms | gen=256
+  TechSynth  |   413.8 tok/s | AL= 2.50 | verify= 5.22ms draft=0.77ms commit=0.05ms | gen=256
+  Mean DFlash2 Direct Greedy (T=0): 513.2 tok/s | Mean AL=3.35
+
+--- DFlash 2 Direct / Non-Thinking Sampled (T=0.6, top_p=0.95, 0.0000-TVD) ---
+  Math       |   696.5 tok/s | AL= 5.14 | verify= 6.30ms draft=0.82ms commit=0.05ms | gen=256
+  Code       |   649.8 tok/s | AL= 4.67 | verify= 6.30ms draft=0.78ms commit=0.06ms | gen=256
+  Dialogue   |   341.6 tok/s | AL= 2.51 | verify= 6.35ms draft=0.78ms commit=0.06ms | gen=256
+  TechSynth  |   333.8 tok/s | AL= 2.40 | verify= 6.31ms draft=0.78ms commit=0.05ms | gen=256
+  Mean DFlash2 Direct Sampled (T=0.6): 505.4 tok/s | Mean AL=3.68
+
+--- SGLang Cookbook 8K -> 1K (8192-tok prompt -> 1024-tok gen, Direct T=0) ---
+  8K->1K (prompt=8192, gen=1024): TTFT=308.1 ms | Decode=473.4 tok/s (TPOT=2.11 ms/tok) | E2E=414.7 tok/s | AL=3.16 | verify=5.70ms draft=0.92ms commit=0.05ms
+
+--- Native 1M Context (1,048,000 tokens) W=1 & Live DFlash 2 ---
+  1M Live W=1 Decode Graph  :  3.684 ms ( 271.4 tok/s | QSA=1.37ms)
+  1M Fast Indexer W=1 verify:  4.306 ms ( 232.3 tok/s)
+  1M Fast Indexer W=8 verify:  8.105 ms ( 616.9 tok/s @ AL=5.0)
+  1M Live DFlash2 (ctx=1048000):   495.1 tok/s | AL= 5.27 | verify= 9.53ms draft=0.93ms | prefill=56.63s (18507.6 tok/s)
+
+================================================================================
+[2/4] genesis bench --qwen4 --spec --drafter copy-spec --steps 256
+================================================================================
+
+=== Qwen4-GENESIS Phase 4B Speculative Benchmark (drafter=copy-spec, layout=layout-b, kv=fp4, hot_vocab=98304, adaptive_w=true, max_seq=16384) ===
+2026-12-04T21:19:19.320079Z  INFO genesis_cuda::qwen4_engine: Qwen4Engine loaded in 30.42s: weights=19.143 GiB, state=0.194 GiB, scratch=1.472 GiB, layout=LayoutB (hc_bf16=false), kv=fp4_e4m3_block16
+  Target VRAM: weights=19.143 GiB, state=0.194 GiB, scratch=1.472 GiB
+
+--- Target Graphed PDL Verify Latency (ctx=4096) ---
+  W= 1 (greedy ):  3.425 ms/verify |   292.0 tok/s @ 100% acc | nodes=640
+  W= 4 (greedy ):  4.607 ms/verify |   868.2 tok/s @ 100% acc | nodes=640
+  W= 6 (greedy ):  5.567 ms/verify |  1077.8 tok/s @ 100% acc | nodes=640
+  W= 8 (greedy ):  6.407 ms/verify |  1248.6 tok/s @ 100% acc | nodes=640
+  W= 8 (sampled):  6.490 ms/verify |  1232.7 tok/s @ 100% acc | nodes=641
+  W=16 (greedy ): 10.601 ms/verify |  1509.3 tok/s @ 100% acc | nodes=640
+
+--- W=1 Plain Graphed Decode Baseline (256 tokens/domain) ---
+  Math       | W=1 Plain |   370.8 tok/s |   2.70 ms/tok | gen=256
+  Code       | W=1 Plain |   371.2 tok/s |   2.69 ms/tok | gen=256
+  Reasoning  | W=1 Plain |   372.3 tok/s |   2.69 ms/tok | gen=256
+  Prose      | W=1 Plain |   370.9 tok/s |   2.70 ms/tok | gen=256
+  Struct     | W=1 Plain |   371.6 tok/s |   2.69 ms/tok | gen=256
+  Mean W=1 Plain: 371.4 tok/s
+2026-12-04T21:19:26.776308Z  INFO genesis_cuda::qwen4_dflash2: Qwen4DFlash2Drafter (4/6-NVFP4) loaded in 0.82s: vram=0.517 GiB, hot_vocab=98304 (full=248320), causal=true, SWA=2048
+
+  DFlash2 VRAM: 0.517 GiB (hot_vocab=98304, adaptive_w=true)
+
+--- R8 Ultra-Wide Copy-Spec Whole-File Edit ---
+  R8 Edit T=0   |  1375.9 tok/s | AL=12.75 | copy_rounds=5 fallback=5 | gen=256
+  R8 Edit T=0.8 |  1348.7 tok/s | AL=12.75 | copy_rounds=5 fallback=5 | gen=256
+
+================================================================================
+[3/4] genesis bench --qwen4 --prefill --chunk-size 4096
+================================================================================
+=== Qwen4-GENESIS Phase-3 Cold Prefill Benchmark ===
+  Model:      ./models/Qwen4-35B-A3B-NVFP4
+  Layout:     layout-b (hc_bf16=false)
+  QSA KV:     fp4_e4m3_block16
+  Max Seq:    1048576 tokens | Chunk: 4096
+2026-12-04T21:20:24.242293Z  INFO genesis_cuda::qwen4_engine: Qwen4Engine loaded in 30.79s: weights=19.143 GiB, state=6.048 GiB, scratch=1.595 GiB, layout=LayoutB (hc_bf16=false), kv=fp4_e4m3_block16
+
+[VRAM Footprint @ max_seq=1048576]
+  Weights:  19.143 GiB
+  State:    6.048 GiB (30x GDN + 10x QSA fp4_e4m3_block16 KV + MXFP8 k_bar + PLE)
+  Scratch:  1.595 GiB (chunk=4096)
+  Total:    26.786 GiB / 32.000 GiB
+
+[Cold Prefill Throughput & Stage Breakdown]
+
+  Prompt =      4096 tok (  1 chunks x 4096) =>   132.04 ms ( 0.132 s) |   31020.2 tok/s
+    Dense QMMA.SF:    22.35 ms ( 17.3%)
+    MoE OMMA.SF:      34.29 ms ( 26.5%)
+    GDN WY C=64:      28.70 ms ( 22.2%)
+    QSA Indexer:       3.26 ms (  2.5%)
+    QSA Sparse FA:    19.01 ms ( 14.7%)
+    HC (81 sites):    19.78 ms ( 15.3%)
+    PLE (Layer 1):     1.63 ms (  1.3%)
+    LM Head (end):     0.32 ms (  0.2%)
+    Sum stages:      129.33 ms (uninstrumented wall:   132.04 ms)
+
+  Prompt =     32768 tok (  8 chunks x 4096) =>  1154.23 ms ( 1.154 s) |   28389.5 tok/s
+    Dense QMMA.SF:   182.36 ms ( 15.8%)
+    MoE OMMA.SF:     272.64 ms ( 23.7%)
+    GDN WY C=64:     226.71 ms ( 19.7%)
+    QSA Indexer:      36.08 ms (  3.1%)
+    QSA Sparse FA:   262.59 ms ( 22.8%)
+    HC (81 sites):   157.90 ms ( 13.7%)
+    PLE (Layer 1):    13.38 ms (  1.2%)
+    LM Head (end):     0.31 ms (  0.0%)
+    Sum stages:     1151.96 ms (uninstrumented wall:  1154.23 ms)
+
+  Prompt =    131072 tok ( 32 chunks x 4096) =>  4869.70 ms ( 4.870 s) |   26915.9 tok/s
+    Dense QMMA.SF:   730.51 ms ( 15.0%)
+    MoE OMMA.SF:    1084.59 ms ( 22.3%)
+    GDN WY C=64:     904.31 ms ( 18.6%)
+    QSA Indexer:     277.33 ms (  5.7%)
+    QSA Sparse FA:  1180.28 ms ( 24.3%)
+    HC (81 sites):   634.17 ms ( 13.0%)
+    PLE (Layer 1):    53.96 ms (  1.1%)
+    LM Head (end):     0.61 ms (  0.0%)
+    Sum stages:     4865.76 ms (uninstrumented wall:  4869.70 ms)
+
+  Prompt =   1048576 tok (256 chunks x 4096) => 53987.64 ms (53.988 s) |   19422.5 tok/s
+    Dense QMMA.SF:  5862.81 ms ( 10.8%)
+    MoE OMMA.SF:    8674.62 ms ( 16.0%)
+    GDN WY C=64:    7216.82 ms ( 13.3%)
+    QSA Indexer:   17102.65 ms ( 31.6%)
+    QSA Sparse FA:  9726.48 ms ( 18.0%)
+    HC (81 sites):  5094.28 ms (  9.4%)
+    PLE (Layer 1):   431.38 ms (  0.8%)
+    LM Head (end):     0.32 ms (  0.0%)
+    Sum stages:    54109.35 ms (uninstrumented wall: 53987.64 ms)
+
+================================================================================
+[4/4] genesis bench --qwen4 --conc --conc-levels 8,16,32,64 --ctx-len 2048 --steps 48
+================================================================================
+
+=== Qwen4-GENESIS Phase 5A High-Batch Multi-Stream Benchmark (levels=[8, 16, 32, 64], ctx=2048, steps=48, layout=layout-b, kv=fp4, hot_vocab=98304) ===
+2026-12-04T21:21:55.791158Z  INFO genesis_cuda::qwen4_engine: Qwen4Engine loaded in 21.80s: weights=19.143 GiB, state=0.104 GiB, scratch=0.121 GiB, layout=LayoutB (hc_bf16=false), kv=fp4_e4m3_block16
+2026-12-04T21:22:00.253131Z  INFO genesis_cuda::qwen4_dflash2: Qwen4DFlash2Drafter (4/6-NVFP4) loaded in 3.34s: vram=0.517 GiB, hot_vocab=98304 (full=248320), causal=true, SWA=2048
+  Shared GPU Weights: target=19.143 GiB + DFlash2(4/6 NVFP4, hot=98304)=0.517 GiB = 19.660 GiB
+
+C     Mode             Tot tok/s Str tok/s     AL   p50ms   p95ms  dft_ms  ver_ms  cmt_ms    VRAM
+--------------------------------------------------------------------------------------------------------
+8     Plain W=1 T=0        507.3      63.4   1.00   15.69   16.26    0.00   15.77    0.00  20.82G
+8     DFlash2 W=6 T=0     1093.5     136.7   3.20   23.48   23.81    2.92   20.20    0.28  20.82G
+8     DFlash2 W=6 T=.8    1073.7     134.2   3.62   27.21   27.74    2.95   23.78    0.28  20.82G
+16    Plain W=1 T=0        955.5      59.7   1.00   16.66   17.20    0.00   16.75    0.00  21.67G
+16    DFlash2 W=6 T=0     2028.4     126.8   3.20   25.27   25.67    2.98   21.95    0.29  21.67G
+16    DFlash2 W=6 T=.8    1808.8     113.1   3.46   30.79   31.45    3.04   27.22    0.32  21.67G
+32    Plain W=1 T=0       1754.1      54.8   1.00   18.10   18.71    0.00   18.24    0.00  23.38G
+32    DFlash2 W=6 T=0     3286.7     102.7   3.20   31.20   31.50    3.47   27.29    0.36  23.38G
+32    DFlash2 W=6 T=.8    2776.0      86.7   3.38   39.15   39.82    3.57   35.05    0.33  23.38G
+32    DFlash2 W=8 T=0     3244.8     101.4   3.58   35.40   35.63    3.59   31.42    0.32  23.38G
+32    DFlash2 W=8 T=.8    2806.5      87.7   3.78   43.40   44.35    3.73   39.00    0.35  23.38G
+  [Cross-Stream Isolation C=32 DFlash2 W=8 T=0]: 32/32 streams 100% BIT-EXACT vs C=1!
+64    Plain W=1 T=0       2947.7      46.1   1.00   21.88   22.18    0.00   21.71    0.00  26.31G
+64    DFlash2 W=4 T=0     4879.4      76.2   2.56   33.54   34.36    2.57   30.65    0.38  26.31G
+64    DFlash2 W=4 T=.8    3862.9      60.4   2.66   43.87   47.20    2.75   40.88    0.38  26.31G
+64    DFlash2 W=6 T=0     4471.1      69.9   2.90   41.39   42.22    3.08   37.95    0.41  26.31G
+64    DFlash2 W=6 T=.8    3962.9      61.9   3.28   52.33   57.18    3.31   49.26    0.39  26.31G
+  [Cross-Stream Isolation C=64 DFlash2 W=8 T=0]: 64/64 streams 100% BIT-EXACT vs C=1!
