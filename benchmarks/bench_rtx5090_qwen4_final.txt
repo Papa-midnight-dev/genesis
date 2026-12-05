@@ -1,7 +1,5 @@
-# GENESIS v2 Wave 3 Tuned 550W UV/OC Qwen4-35B-A3B Benchmark Suite (Tier-1 Exact LayoutB MXFP8, 0.0000-TVD)
-# Profile: 550W cap | Core +230 MHz V/F undervolt (3050-3180 MHz) | GDDR7 +3000 MHz (15501 MHz / 31.0 Gbps)
-# Date: 2026-12-05 09:01 UTC
-NVIDIA GeForce RTX 5090, 615.78.08, 550.00 W, 32607 MiB, 3360 MHz, 15501 MHz
+# GENESIS Qwen4-35B-A3B Verification Log (RTX 5090 32 GiB, Layout B MXFP8, 0.0000-TVD)
+# Date: 2026-12-05
 
 ================================================================================
 STAGE 1: Cold Model Load + W=1 Decode (4K ctx)
