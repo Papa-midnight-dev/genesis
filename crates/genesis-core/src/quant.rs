@@ -1227,6 +1227,8 @@ pub struct ModelOptNvfp4ExpertLayer {
     pub num_experts: usize,
     pub hidden_size: usize,
     pub inter_size: usize,
+    /// True when `w13_weight` / `w13_scale` use 8-row pair-interleaved `[E, inter/8, 16, ...]` layout.
+    pub pair_interleaved: bool,
     /// Stacked `[E, 2 * inter_size, hidden_size / 2]` packed E2M1 nibbles (`0..inter` = gate, `inter..2*inter` = up).
     pub w13_weight: Vec<u8>,
     /// Stacked `[E, 2 * inter_size, hidden_size / 16]` FP8 E4M3 group-16 scales.
@@ -1259,6 +1261,123 @@ impl ModelOptNvfp4ExpertLayer {
         hidden_size: usize,
         inter_size: usize,
     ) -> Result<Self> {
+        Self::load_from_store_inner(store, lm_prefix, layer_idx, num_experts, hidden_size, inter_size, false)
+    }
+
+    /// Load all `num_experts` directly into 8-row pair-interleaved `[E, inter/8, 16, ...]` layout
+    /// inside caller-supplied (e.g., reusable pinned host) buffers in a single Rayon pass.
+    /// Zero per-layer heap allocation or Linux page faults!
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_pair_interleaved_from_store(
+        store: &SafetensorsStore,
+        lm_prefix: &str,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        inter_size: usize,
+        w13_weight: &mut [u8],
+        w13_scale: &mut [u8],
+        w13_s2_gate: &mut [f32],
+        w13_s2_up: &mut [f32],
+        w2_weight: &mut [u8],
+        w2_scale: &mut [u8],
+        w2_s2_down: &mut [f32],
+    ) -> Result<()> {
+        ensure!(hidden_size.is_multiple_of(16), "hidden_size must be a multiple of 16");
+        ensure!(inter_size.is_multiple_of(16), "inter_size must be a multiple of 16");
+
+        let w13_half_q_bytes = inter_size * (hidden_size / 2);
+        let w13_half_s_bytes = inter_size * (hidden_size / 16);
+        let w2_q_bytes = hidden_size * (inter_size / 2);
+        let w2_s_bytes = hidden_size * (inter_size / 16);
+
+        ensure!(w13_weight.len() == num_experts * 2 * w13_half_q_bytes);
+        ensure!(w13_scale.len() == num_experts * 2 * w13_half_s_bytes);
+        ensure!(w13_s2_gate.len() == num_experts && w13_s2_up.len() == num_experts);
+        ensure!(w2_weight.len() == num_experts * w2_q_bytes);
+        ensure!(w2_scale.len() == num_experts * w2_s_bytes);
+        ensure!(w2_s2_down.len() == num_experts);
+
+        let read_scalar_f32 = |name: &str| -> Result<f32> {
+            let b = store.tensor_bytes(name)?;
+            ensure!(b.len() == 4, "expected 4-byte F32 scalar for {name}, got {}", b.len());
+            Ok(f32::from_le_bytes(b.try_into().unwrap()))
+        };
+
+        let q_blk8 = 8 * (hidden_size / 2);
+        let s_blk8 = 8 * (hidden_size / 16);
+        let n_grp8 = inter_size / 8;
+
+        w13_weight
+            .par_chunks_exact_mut(2 * w13_half_q_bytes)
+            .zip(w13_scale.par_chunks_exact_mut(2 * w13_half_s_bytes))
+            .zip(w13_s2_gate.par_iter_mut())
+            .zip(w13_s2_up.par_iter_mut())
+            .zip(w2_weight.par_chunks_exact_mut(w2_q_bytes))
+            .zip(w2_scale.par_chunks_exact_mut(w2_s_bytes))
+            .zip(w2_s2_down.par_iter_mut())
+            .enumerate()
+            .try_for_each(
+                |(e, ((((((w13_q_dst, w13_s_dst), s2_g_dst), s2_u_dst), w2_q_dst), w2_s_dst), s2_d_dst))| -> Result<()> {
+                    let ep = format!("{lm_prefix}.layers.{layer_idx}.mlp.experts.{e}");
+                    let gq = store.tensor_bytes(&format!("{ep}.gate_proj.weight"))?;
+                    let gs = store.tensor_bytes(&format!("{ep}.gate_proj.weight_scale"))?;
+                    let uq = store.tensor_bytes(&format!("{ep}.up_proj.weight"))?;
+                    let us = store.tensor_bytes(&format!("{ep}.up_proj.weight_scale"))?;
+                    let dq = store.tensor_bytes(&format!("{ep}.down_proj.weight"))?;
+                    let ds = store.tensor_bytes(&format!("{ep}.down_proj.weight_scale"))?;
+
+                    ensure!(gq.len() == w13_half_q_bytes && uq.len() == w13_half_q_bytes);
+                    ensure!(gs.len() == w13_half_s_bytes && us.len() == w13_half_s_bytes);
+                    ensure!(dq.len() == w2_q_bytes && ds.len() == w2_s_bytes);
+
+                    for g in 0..n_grp8 {
+                        let go = g * q_blk8;
+                        let dst_o = g * 2 * q_blk8;
+                        w13_q_dst[dst_o..dst_o + q_blk8].copy_from_slice(&gq[go..go + q_blk8]);
+                        w13_q_dst[dst_o + q_blk8..dst_o + 2 * q_blk8]
+                            .copy_from_slice(&uq[go..go + q_blk8]);
+                        let so = g * s_blk8;
+                        let sdst_o = g * 2 * s_blk8;
+                        w13_s_dst[sdst_o..sdst_o + s_blk8].copy_from_slice(&gs[so..so + s_blk8]);
+                        w13_s_dst[sdst_o + s_blk8..sdst_o + 2 * s_blk8]
+                            .copy_from_slice(&us[so..so + s_blk8]);
+                    }
+
+                    *s2_g_dst = read_scalar_f32(&format!("{ep}.gate_proj.weight_scale_2"))?;
+                    *s2_u_dst = read_scalar_f32(&format!("{ep}.up_proj.weight_scale_2"))?;
+                    w2_q_dst.copy_from_slice(dq);
+                    w2_s_dst.copy_from_slice(ds);
+                    *s2_d_dst = read_scalar_f32(&format!("{ep}.down_proj.weight_scale_2"))?;
+                    Ok(())
+                },
+            )?;
+
+        Ok(())
+    }
+
+    /// Load all `num_experts` directly into 8-row pair-interleaved `[E, inter/8, 16, ...]` layout in a single
+    /// Rayon pass (eliminates the second `10.7 GiB` CPU repack pass at startup!).
+    pub fn load_pair_interleaved_from_store(
+        store: &SafetensorsStore,
+        lm_prefix: &str,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        inter_size: usize,
+    ) -> Result<Self> {
+        Self::load_from_store_inner(store, lm_prefix, layer_idx, num_experts, hidden_size, inter_size, true)
+    }
+
+    fn load_from_store_inner(
+        store: &SafetensorsStore,
+        lm_prefix: &str,
+        layer_idx: usize,
+        num_experts: usize,
+        hidden_size: usize,
+        inter_size: usize,
+        pair_interleaved_8row: bool,
+    ) -> Result<Self> {
         ensure!(hidden_size.is_multiple_of(16), "hidden_size must be a multiple of 16");
         ensure!(inter_size.is_multiple_of(16), "inter_size must be a multiple of 16");
 
@@ -1284,6 +1403,10 @@ impl ModelOptNvfp4ExpertLayer {
             ensure!(b.len() == 4, "expected 4-byte F32 scalar for {name}, got {}", b.len());
             Ok(f32::from_le_bytes(b.try_into().unwrap()))
         };
+
+        let q_blk8 = 8 * (hidden_size / 2);
+        let s_blk8 = 8 * (hidden_size / 16);
+        let n_grp8 = inter_size / 8;
 
         // Parallel per-expert gather straight from zero-copy mmap'd safetensors shards
         w13_weight
@@ -1336,10 +1459,25 @@ impl ModelOptNvfp4ExpertLayer {
                     ensure!(gs.len() == w13_half_s_bytes && us.len() == w13_half_s_bytes);
                     ensure!(dq.len() == w2_q_bytes && ds.len() == w2_s_bytes);
 
-                    w13_q_dst[..w13_half_q_bytes].copy_from_slice(gq);
-                    w13_q_dst[w13_half_q_bytes..].copy_from_slice(uq);
-                    w13_s_dst[..w13_half_s_bytes].copy_from_slice(gs);
-                    w13_s_dst[w13_half_s_bytes..].copy_from_slice(us);
+                    if pair_interleaved_8row {
+                        for g in 0..n_grp8 {
+                            let go = g * q_blk8;
+                            let dst_o = g * 2 * q_blk8;
+                            w13_q_dst[dst_o..dst_o + q_blk8].copy_from_slice(&gq[go..go + q_blk8]);
+                            w13_q_dst[dst_o + q_blk8..dst_o + 2 * q_blk8]
+                                .copy_from_slice(&uq[go..go + q_blk8]);
+                            let so = g * s_blk8;
+                            let sdst_o = g * 2 * s_blk8;
+                            w13_s_dst[sdst_o..sdst_o + s_blk8].copy_from_slice(&gs[so..so + s_blk8]);
+                            w13_s_dst[sdst_o + s_blk8..sdst_o + 2 * s_blk8]
+                                .copy_from_slice(&us[so..so + s_blk8]);
+                        }
+                    } else {
+                        w13_q_dst[..w13_half_q_bytes].copy_from_slice(gq);
+                        w13_q_dst[w13_half_q_bytes..].copy_from_slice(uq);
+                        w13_s_dst[..w13_half_s_bytes].copy_from_slice(gs);
+                        w13_s_dst[w13_half_s_bytes..].copy_from_slice(us);
+                    }
 
                     *s2_g_dst = read_scalar_f32(&format!("{ep}.gate_proj.weight_scale_2"))?;
                     *s2_u_dst = read_scalar_f32(&format!("{ep}.up_proj.weight_scale_2"))?;
@@ -1359,6 +1497,7 @@ impl ModelOptNvfp4ExpertLayer {
             num_experts,
             hidden_size,
             inter_size,
+            pair_interleaved: pair_interleaved_8row,
             w13_weight,
             w13_scale,
             w13_s2_gate,
@@ -1395,9 +1534,18 @@ impl ModelOptNvfp4ExpertLayer {
 
         let mut out = vec![0.0f32; rows * cols];
         for r in 0..rows {
-            let s2 = if r < self.inter_size { s2_g } else { s2_u };
-            let q_row = &q_slice[r * (cols / 2)..(r + 1) * (cols / 2)];
-            let s_row = &s_slice[r * (cols / 16)..(r + 1) * (cols / 16)];
+            let is_up = r >= self.inter_size;
+            let s2 = if is_up { s2_u } else { s2_g };
+            let phys_r = if self.pair_interleaved {
+                let loc = if is_up { r - self.inter_size } else { r };
+                let grp = loc / 8;
+                let off = loc % 8;
+                grp * 16 + if is_up { 8 } else { 0 } + off
+            } else {
+                r
+            };
+            let q_row = &q_slice[phys_r * (cols / 2)..(phys_r + 1) * (cols / 2)];
+            let s_row = &s_slice[phys_r * (cols / 16)..(phys_r + 1) * (cols / 16)];
             let dst = &mut out[r * cols..(r + 1) * cols];
             for blk in 0..(cols / 16) {
                 let eff = e4m3_to_f32(s_row[blk]) * s2;
@@ -1882,6 +2030,7 @@ mod tests {
             num_experts,
             hidden_size: hidden,
             inter_size: inter,
+            pair_interleaved: false,
             w13_weight: w13_weight.clone(),
             w13_scale: w13_scale.clone(),
             w13_s2_gate: s2_gate.clone(),

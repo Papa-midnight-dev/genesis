@@ -2,4 +2,4 @@ GENESIS
 Copyright 2026 GENESIS Contributors
 
 This product includes software developed as part of the GENESIS clean-sheet
-Rust + NVIDIA Blackwell (sm_120a) CUDA inference engine project.
+NVIDIA Blackwell (SM120a) looped-transformer inference engine project.

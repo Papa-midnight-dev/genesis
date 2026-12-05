@@ -1,5 +1,6 @@
 # Phase 4B — `C=1` & `1M` Roofline Hill-Climb (Undisputed `#1` Single-5090 `Layout B` Design)
 
+**Owner**: Creative Director -> `qwen4-builder` (`Gemini 4 Neon High`)
 **Base Commit**: `28afe09` (Phase 4 complete: `398/398` zero-spill kernels, `4x` sanitizer clean, `256/256` bit-exact, `TVD = 2.214e-16`, `W=1 = 373.2 tok/s`, `DFlash2 = 437.8 / 441.1 tok/s`, `1M DFlash2 = 299.7 tok/s`)
 **Hardware**: Single consumer RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`).
 **Quality Invariant**: **ZERO quality compromise** — keep `Layout B` (`MXFP8` dense trunk + `ModelOpt NVFP4` MoE, `KL <= 0.001`, `100%` Top-1), `TVD < 1e-12`, and `256/256` bit-exact `W=1 == W=4 == W=8 == DFlash2 == R8`!

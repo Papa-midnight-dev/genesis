@@ -259,6 +259,40 @@ impl SafetensorsFile {
         let end = self.data_offset + info.data_end;
         Ok(&self.mmap[start..end])
     }
+
+    /// Zero-copy raw byte slice for pre-validated data offsets relative to `data_offset`.
+    #[inline]
+    pub fn raw_data_slice(&self, data_start: usize, data_end: usize) -> &[u8] {
+        let start = self.data_offset + data_start;
+        let end = self.data_offset + data_end;
+        &self.mmap[start..end]
+    }
+
+    /// Advise random access (`MADV_RANDOM`) to disable sequential 128 KiB readahead amplification.
+    pub fn advise_random_range(&self, data_start: usize, data_end: usize) {
+        #[cfg(unix)]
+        {
+            let start = self.data_offset + data_start;
+            let len = data_end.saturating_sub(data_start);
+            let _ = self.mmap.advise_range(memmap2::Advice::Random, start, len);
+        }
+        #[cfg(not(unix))]
+        let _ = (data_start, data_end);
+    }
+
+    /// Pre-populate hardware page-table entries (`MADV_POPULATE_READ` on Linux) for zero runtime page faults.
+    pub fn populate_read_range(&self, data_start: usize, data_end: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            let start = self.data_offset + data_start;
+            let len = data_end.saturating_sub(data_start);
+            let _ = self
+                .mmap
+                .advise_range(memmap2::Advice::PopulateRead, start, len);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (data_start, data_end);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -355,6 +389,20 @@ impl SafetensorsStore {
 
     pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name)
+    }
+
+    /// Zero-copy direct mmap slice from pre-resolved `(shard_index, data_start, data_end)`.
+    #[inline]
+    pub fn raw_shard_slice(&self, shard_index: usize, data_start: usize, data_end: usize) -> &[u8] {
+        self.shards[shard_index].raw_data_slice(data_start, data_end)
+    }
+
+    pub fn advise_random_shard(&self, shard_index: usize, data_start: usize, data_end: usize) {
+        self.shards[shard_index].advise_random_range(data_start, data_end);
+    }
+
+    pub fn populate_read_shard(&self, shard_index: usize, data_start: usize, data_end: usize) {
+        self.shards[shard_index].populate_read_range(data_start, data_end);
     }
 
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], SafetensorsError> {

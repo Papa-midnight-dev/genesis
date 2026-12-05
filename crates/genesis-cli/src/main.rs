@@ -218,11 +218,11 @@ enum Commands {
         /// Optional 1-based inclusive subset of needle cases (e.g. `1-9` or `10-12`); default runs all 12.
         #[arg(long = "needle-range")]
         needle_range: Option<String>,
-        /// Drafter backend for `bench --qwen4 --spec`: `dflash2`, `mtp`, `copy-spec`, or `all`.
+        /// Drafter backend for `bench --qwen4 --spec`: `dflash2`, `auto` (DFlash2+Copy-Spec), `mtp`, `copy-spec`, or `all`.
         #[arg(long, default_value = "dflash2")]
         drafter: String,
         /// Hot-vocab draft `lm_head` size for Qwen4 DFlash 2 (`32768`, `65536`, `98304`, or `248320`).
-        #[arg(long = "hot-vocab", default_value_t = 98_304)]
+        #[arg(long = "hot-vocab", default_value_t = 32_768)]
         hot_vocab: usize,
         /// Disable adaptive pre-draw lookahead width (force fixed W=8 for DFlash 2).
         #[arg(long = "fixed-width", default_value_t = false)]
@@ -290,11 +290,11 @@ enum Commands {
         /// Qwen4 QSA KV cache dtype (`fp4`, `fp8`, or `bf16`).
         #[arg(long = "kv-dtype", default_value = "fp4")]
         kv_dtype: String,
-        /// Qwen4 speculative drafter (`dflash2`, `copy-spec`, `mtp`, or `none`).
+        /// Qwen4 speculative drafter (`dflash2`, `auto`, `copy-spec`, `mtp`, or `none`).
         #[arg(long, default_value = "dflash2")]
         drafter: String,
-        /// Qwen4 DFlash 2 hot-vocab size (`98304` default).
-        #[arg(long = "hot-vocab", default_value_t = 98_304)]
+        /// Qwen4 DFlash 2 hot-vocab size (`32768` default, L2-resident + 512-slot dynamic supplement).
+        #[arg(long = "hot-vocab", default_value_t = 32_768)]
         hot_vocab: usize,
         /// Opt-in lazy 27-layer Qwen4 Vision encoder (0 B vision VRAM when omitted!).
         #[arg(long, default_value_t = false)]
@@ -1951,18 +1951,24 @@ fn run_qwen4_spec_bench(
         math_ref_verify.push(m_cur);
     }
 
-    // 3. DFlash 2 Benchmark (Greedy + Sampled T=0.8/top_p=0.95)
-    let run_df = drafter_mode == "dflash2" || drafter_mode == "all" || drafter_mode == "copy-spec";
+    // 3. DFlash 2 / Auto Benchmark (Greedy + Sampled T=0.8/top_p=0.95)
+    let is_auto = drafter_mode == "auto";
+    let run_df = drafter_mode == "dflash2"
+        || drafter_mode == "auto"
+        || drafter_mode == "all"
+        || drafter_mode == "copy-spec";
     let mut df_opt = if run_df {
         let mut df_cfg = Qwen4DFlash2Config::default_for(&resolved_dflash_dir);
         df_cfg.hot_vocab_size = hot_vocab;
         df_cfg.adaptive_width = adaptive_width;
+        df_cfg.auto_copy_spec = is_auto;
         let df = Qwen4DFlash2Drafter::load(&engine, df_cfg)?;
         println!(
-            "\n  DFlash2 VRAM: {:.3} GiB (hot_vocab={}, adaptive_w={})",
+            "\n  DFlash2 VRAM: {:.3} GiB (hot_vocab={}, adaptive_w={}, auto_copy_spec={})",
             df.vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             df.hot_vocab_size(),
             adaptive_width,
+            is_auto,
         );
         Some(df)
     } else {
@@ -1970,8 +1976,9 @@ fn run_qwen4_spec_bench(
     };
 
     if let Some(ref mut df) = df_opt {
-        if drafter_mode == "dflash2" || drafter_mode == "all" {
-            println!("\n--- DFlash 2 Greedy (T=0, adaptive W<=8, hot_vocab={hot_vocab}) ---");
+        if drafter_mode == "dflash2" || drafter_mode == "auto" || drafter_mode == "all" {
+            let label = if is_auto { "Auto (DFlash2+CopySpec)" } else { "DFlash 2" };
+            println!("\n--- {label} Greedy (T=0, adaptive W<=8, hot_vocab={hot_vocab}) ---");
             let mut sum_tps = 0.0f64;
             let mut sum_al = 0.0f64;
             for (di, &(name, text)) in domains.iter().enumerate() {
@@ -2020,7 +2027,9 @@ fn run_qwen4_spec_bench(
             let mut sum_al_s = 0.0f64;
             for &(name, text) in domains {
                 let prompt = tok.encode_with_special(text)?;
-                let first_tok = df.prefill_and_prime(&mut engine, &prompt, 2048)?;
+                let _ = df.prefill_and_prime(&mut engine, &prompt, 2048)?;
+                let first_tok =
+                    engine.sample_last_prefill_token(scfg.temperature, scfg.top_p, scfg.seed)?;
                 let rep = df.generate_from_primed(&mut engine, first_tok, gen_n, Some(scfg), true)?;
                 let v_ms = rep.verify_ms / rep.rounds.max(1) as f64;
                 let d_ms = rep.draft_ms / rep.rounds.max(1) as f64;
@@ -2090,7 +2099,9 @@ fn run_qwen4_spec_bench(
             let mut sum_al_ds = 0.0f64;
             for &(name, text) in direct_domains {
                 let prompt = tok.encode_with_special(text)?;
-                let first_tok = df.prefill_and_prime(&mut engine, &prompt, 2048)?;
+                let _ = df.prefill_and_prime(&mut engine, &prompt, 2048)?;
+                let first_tok =
+                    engine.sample_last_prefill_token(scfg_d.temperature, scfg_d.top_p, scfg_d.seed)?;
                 let rep = df.generate_from_primed(&mut engine, first_tok, gen_n, Some(scfg_d), true)?;
                 let v_ms = rep.verify_ms / rep.rounds.max(1) as f64;
                 let d_ms = rep.draft_ms / rep.rounds.max(1) as f64;

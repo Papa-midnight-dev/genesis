@@ -94,22 +94,24 @@ pub fn parse_qwen4_kv_mode(s: &str) -> Result<QsaKvMode> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Qwen4DrafterMode {
     DFlash2,
+    Auto,
     CopySpec,
     None,
 }
 
 pub fn parse_qwen4_drafter_mode(s: &str) -> Result<Qwen4DrafterMode> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "dflash2" | "dflash" | "" => Ok(Qwen4DrafterMode::DFlash2),
+        "dflash2" | "dflash" => Ok(Qwen4DrafterMode::DFlash2),
+        "auto" | "" => Ok(Qwen4DrafterMode::Auto),
         "copy-spec" | "copyspec" | "r8" => Ok(Qwen4DrafterMode::CopySpec),
         "none" | "off" | "plain" => Ok(Qwen4DrafterMode::None),
         "mtp" => {
             tracing::warn!(
-                "MTP drafter requested in server mode; falling back to plain W=1 (use --drafter dflash2 for maximum throughput)"
+                "MTP drafter requested in server mode; falling back to plain W=1 (use --drafter dflash2 or auto for maximum throughput)"
             );
             Ok(Qwen4DrafterMode::None)
         }
-        other => bail!("unsupported Qwen4 drafter '{other}' (expected dflash2, copy-spec, mtp, or none)"),
+        other => bail!("unsupported Qwen4 drafter '{other}' (expected dflash2, auto, copy-spec, mtp, or none)"),
     }
 }
 
@@ -431,7 +433,10 @@ fn init_qwen4_backend(
         Qwen4DenseLayout::LayoutA => "layout-a".to_string(),
     };
 
-    let want_dflash = drafter_mode == Qwen4DrafterMode::DFlash2 && cfg.drafter_dir.is_some();
+    let want_dflash = matches!(
+        drafter_mode,
+        Qwen4DrafterMode::DFlash2 | Qwen4DrafterMode::Auto
+    ) && cfg.drafter_dir.is_some();
     let max_seq_len = cfg.max_context_len.clamp(512, 1_048_576);
     let prefill_chunk = align_prefill_chunk_64(cfg.prefill_micro_chunk);
 
@@ -488,6 +493,7 @@ fn init_qwen4_backend(
         let df_dir = cfg.drafter_dir.as_ref().unwrap();
         let mut df_cfg = Qwen4DFlash2Config::default_for(df_dir);
         df_cfg.hot_vocab_size = cfg.qwen4_hot_vocab.clamp(32_768, 248_320);
+        df_cfg.auto_copy_spec = cfg.qwen4_drafter.trim().eq_ignore_ascii_case("auto");
         tracing::info!(
             dflash_dir = %df_dir.display(),
             hot_vocab = df_cfg.hot_vocab_size,
@@ -1494,7 +1500,10 @@ fn step_prefill_chunk(
             return PrefillStepOutcome::CompletedOrAborted;
         }
 
-        let copy_spec = if drafter_mode == Qwen4DrafterMode::CopySpec {
+        let copy_spec = if matches!(
+            drafter_mode,
+            Qwen4DrafterMode::CopySpec | Qwen4DrafterMode::Auto
+        ) {
             let mut cs = CopySpecPredictor::new(&job.prompt_tokens, CopySpecConfig::default(), None);
             cs.observe_committed_tokens(&[first_tok]);
             Some(cs)
@@ -1576,10 +1585,12 @@ fn step_single_stream(
     );
     let can_gpu_block_verify = !sampled || backend.engine().supports_gpu_block_verify();
 
-    // 1. Optional R8 Copy-Spec path (`--drafter copy-spec`, lossless greedy & T>0 W=16!)
+    // 1. Optional R8 Copy-Spec path (`--drafter copy-spec` OR `--drafter auto`, lossless greedy & T>0 W=16!)
     // QA-3 (D16): Pass `max_w >= 16` (`propose_wide` requires `max_remaining >= 16`!) and report_wide_result!
-    if drafter_mode == Qwen4DrafterMode::CopySpec
-        && can_gpu_block_verify
+    if matches!(
+        drafter_mode,
+        Qwen4DrafterMode::CopySpec | Qwen4DrafterMode::Auto
+    ) && can_gpu_block_verify
         && max_rem_seq >= 16
         && remaining_tokens >= 16
     {
@@ -1588,7 +1599,8 @@ fn step_single_stream(
             if let Some(prop) = cs.propose_wide(st.pending_token, max_w) {
                 let w = prop.tokens.len().min(max_w);
                 if w >= 2 {
-                    let (eng, _) = backend.engine_and_dflash_mut();
+                    let (eng, df_opt) = backend.engine_and_dflash_mut();
+                    let ctx_pos = eng.cur_pos();
                     let res = if sampled {
                         let mut descs = vec![LeviathanRowDesc::leaf(); w];
                         for j in 0..(w - 1) {
@@ -1618,6 +1630,38 @@ fn step_single_stream(
                     };
                     match res {
                         Ok((n_acc, next_tok)) => {
+                            let mut emitted_list = Vec::with_capacity(n_acc);
+                            emitted_list.extend_from_slice(&prop.tokens[1..n_acc]);
+                            emitted_list.push(next_tok);
+                            if let Some(df) = df_opt {
+                                // Keep DFlash2 SWA KV ring & 512-slot rolling OOV supplement exact
+                                // across Copy-Spec rounds in `--drafter auto`!
+                                let taps_ptr = eng.dflash_taps_ptr();
+                                let append_res = if n_acc <= DF_B {
+                                    df.append_context_taps_graphed(eng.ctx(), eng.stream(), taps_ptr, ctx_pos, n_acc)
+                                } else {
+                                    df.append_context_taps_graphed(eng.ctx(), eng.stream(), taps_ptr, ctx_pos, DF_B)
+                                        .and_then(|_| {
+                                            let taps_ptr2 = taps_ptr + (DF_B * 10_240 * 2) as u64;
+                                            df.append_context_taps_graphed(
+                                                eng.ctx(),
+                                                eng.stream(),
+                                                taps_ptr2,
+                                                ctx_pos + DF_B,
+                                                n_acc - DF_B,
+                                            )
+                                        })
+                                };
+                                if let Err(e) = append_res.and_then(|_| df.patch_hot_vocab_tokens(eng.stream(), &emitted_list)) {
+                                    let _ = eng.abort_pending_work();
+                                    df.reset();
+                                    let _ = try_emit_event(
+                                        &st.tx,
+                                        StreamEvent::Error(format!("dflash2 sync error: {e}")),
+                                    );
+                                    return false;
+                                }
+                            }
                             if let Err(e) = eng.commit_verify_accepted(n_acc) {
                                 let _ = try_emit_event(
                                     &st.tx,
@@ -1627,9 +1671,6 @@ fn step_single_stream(
                             }
                             st.seq_pos += n_acc;
                             st.round += 1;
-                            let mut emitted_list = Vec::with_capacity(n_acc);
-                            emitted_list.extend_from_slice(&prop.tokens[1..n_acc]);
-                            emitted_list.push(next_tok);
                             cs.report_wide_result(&prop, n_acc, next_tok);
                             return emit_stream_tokens(st, &emitted_list, next_tok, max_seq_len);
                         }
@@ -1648,8 +1689,10 @@ fn step_single_stream(
 
     // 2. Primary C=1 Fast Graphed PDL DFlash 2 path (`W in {4, 6, 8}`, lossless greedy & 0.0000-TVD BlockVerify!)
     let (eng, df_opt) = backend.engine_and_dflash_mut();
-    if drafter_mode == Qwen4DrafterMode::DFlash2
-        && can_gpu_block_verify
+    if matches!(
+        drafter_mode,
+        Qwen4DrafterMode::DFlash2 | Qwen4DrafterMode::Auto
+    ) && can_gpu_block_verify
         && df_opt.is_some()
         && max_rem_seq >= 2
         && remaining_tokens >= 2
@@ -1720,6 +1763,7 @@ fn step_single_stream(
             let mut emitted_list = Vec::with_capacity(n_acc);
             emitted_list.extend_from_slice(&draft_toks[1..n_acc]);
             emitted_list.push(next_tok);
+            df.patch_hot_vocab_tokens(eng.stream(), &emitted_list)?;
             Ok((emitted_list, next_tok, n_acc))
         })();
 
@@ -1727,6 +1771,9 @@ fn step_single_stream(
             Ok((emitted_list, next_tok, n_acc)) => {
                 st.seq_pos += n_acc;
                 st.round += 1;
+                if let Some(ref mut cs) = st.copy_spec {
+                    cs.observe_committed_tokens(&emitted_list);
+                }
                 return emit_stream_tokens(st, &emitted_list, next_tok, max_seq_len);
             }
             Err(e) => {
@@ -1751,13 +1798,16 @@ fn step_single_stream(
             // QA-3 (D14): Propagate DFlash2 tap append failure instead of silently discarding!
             if let Some(df) = df_opt {
                 let taps_ptr = eng.dflash_taps_ptr();
-                if let Err(e) = df.append_context_taps_graphed(
-                    eng.ctx(),
-                    eng.stream(),
-                    taps_ptr,
-                    st.seq_pos,
-                    1,
-                ) {
+                if let Err(e) = df
+                    .append_context_taps_graphed(
+                        eng.ctx(),
+                        eng.stream(),
+                        taps_ptr,
+                        st.seq_pos,
+                        1,
+                    )
+                    .and_then(|_| df.patch_hot_vocab_tokens(eng.stream(), &[next_tok]))
+                {
                     tracing::error!("C=1 W=1 DFlash2 tap append failed: {e}");
                     let _ = eng.abort_pending_work();
                     df.reset();
@@ -1840,8 +1890,10 @@ fn step_batch_streams(
     // QA-3 (D16): Do NOT clamp batch `spec_w` by `min_rem_toks`!
     // `emit_stream_tokens` already stops emitting at `st.emitted >= st.req.max_tokens`, so a single
     // stream near its `max_tokens` never drags all 64 streams down from `DFlash 2 W=4` to plain `W=1`!
-    let use_dflash = drafter_mode == Qwen4DrafterMode::DFlash2
-        && backend.has_dflash()
+    let use_dflash = matches!(
+        drafter_mode,
+        Qwen4DrafterMode::DFlash2 | Qwen4DrafterMode::Auto
+    ) && backend.has_dflash()
         && min_rem_seq >= 2;
     let spec_w = if use_dflash {
         let target_w = if c <= 32 { 6 } else { 4 };

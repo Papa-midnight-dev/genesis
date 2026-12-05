@@ -1,5 +1,6 @@
 # Phase 5A — High-Batch `C=32 / C=64` Saturated-Union `DFlash 2` Engine + Prefill Roofline Hill-Climb (`4K–1M`) + `C=1` HC/Router Polish
 
+**Owner**: Creative Director -> `qwen4-builder` (`Gemini 4 Neon High`)
 **Base Commit**: `962c5bb` (Phase 4B complete: `405/405` zero-spill kernels, `4x` sanitizer clean, `KL = 0.00001`, `TVD = 2.214e-16`, `256/256` bit-exact, `35.1 us/L` `HMMA` MoE, `W=1 = 375.0 tok/s`, `Thinking T=0.8 = 550.0 / 616.7 tok/s`, `R8 = 1,406.9 tok/s`, **`1M DFlash2 = 382.2 tok/s`**!)
 **Hardware**: Single consumer RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`).
 **Quality Invariant**: **ZERO quality compromise** — keep `Layout B` (`MXFP8` dense + `ModelOpt NVFP4` MoE) + Native `fp4_e4m3_block16` QSA KV + FP32 GDN master state (`0.0000` TVD, `0` spills across 100% of `.cu`, `4x compute-sanitizer` clean).

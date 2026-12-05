@@ -1,7 +1,8 @@
 # Phase 6A — Full 6-Model Adversarial QA Remediation (`QA-1` through `QA-5`)
 
+**Owner**: Creative Director -> `qwen4-builder` (`Gemini 4 Neon High`)
 **Base Commit**: `afb4290` (Phase 5B complete)
-**Source**: 6-Model Pre-Release Adversarial QA Audit (18 deduplicated P0/P1 findings remediated and regression-tested).
+**Source**: 6-Model Pre-Release Adversarial QA Audit (GPT-6.2 Sol XHigh, GPT-6.2 Astra High, Claude Opus 5.5 High, GPT-6 Pro Oracle, Gemini 4 Carbon High, Claude Fable 5.2 High).
 **Mission**: Remediate **100% of real P0 & P1 findings (`D1`–`D18`)** with dedicated regression tests, ZERO quality or speed regressions (and major live `C=64` HTTP soak speedup!), `0` spills across 100% of `.cu`, `0` Rust warnings, `4x compute-sanitizer` clean, `0` stray GPU processes, and `0` PII!
 
 ---

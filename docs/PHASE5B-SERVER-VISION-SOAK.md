@@ -1,5 +1,6 @@
 # Phase 5B — Production `genesis-server` (`Qwen 4` OpenAI SSE + UDS/TCP + Radix Prefix Cache + Voice Preemption + Lazy 27L Qwen 4 Vision + `Qwen4-27B` Ready + 90 s Soak Gauntlet)
 
+**Owner**: Creative Director -> `qwen4-builder` (`Gemini 4 Neon High`)
 **Base Commit**: `2fc67c8` (Phase 5A complete: `436/436` zero-spill kernels, `12/12` `compute-sanitizer` clean, `C=32 = 3,629 / 3,166 tok/s`, `C=64 = 4,912 / 4,456 tok/s` `64/64` bit-exact in `26.31 GiB`, `4K-1M` cold prefill `30.9K / 28.5K / 27.1K / 21.8K tok/s`, `1M DFlash2 = 442.9 tok/s`, `Thinking 5-domain = 606.1 / 602.4 tok/s`, `Struct = 825.3 tok/s`, `R8 = 1,406.9 tok/s`)
 **Hardware**: Single consumer RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`).
 **Quality & Safety Invariant**: Zero spills across 100% of `.cu`, `0` Rust warnings (`RUSTFLAGS="-D warnings"`), `4x compute-sanitizer` clean on all new Vision/Server GPU kernels, `0.000 GiB` soak VRAM drift, `0` panics/5xx, `0` stray GPU processes, `0` PII!

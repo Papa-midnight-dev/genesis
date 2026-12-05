@@ -10,9 +10,10 @@ use crate::context::{
 };
 use crate::cubins::QWEN4_BATCH_CUBIN;
 use crate::ffi::{
-    CUdeviceptr, CUtensorMap, CudaResult, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+    CUdeviceptr, CUtensorMap, CudaError, CudaResult, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
     CU_TENSOR_MAP_SWIZZLE_64B,
 };
+use crate::graph::GuardedStepGraph;
 use crate::ops_qwen4::{GpuLinearWeight, QsaKvMode};
 use crate::qwen4_dflash2::Qwen4DFlash2Drafter;
 use crate::qwen4_engine::{AttnLayerWeights, HcSiteWeights, Qwen4Engine};
@@ -24,6 +25,7 @@ use genesis_core::spec_decode::{
     derive_domain_seed, is_greedy_temp, LeviathanRowDesc, RNG_DOMAIN_DRAFT_PROPOSAL,
     RNG_DOMAIN_TARGET_VERIFY,
 };
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -1624,10 +1626,22 @@ pub struct Qwen4BatchEngine<'a> {
 
     pool_bytes: usize,
     scratch_bytes: usize,
+    // Wave 2 Step 5A: Cached CUDA Graphs for C=1..64 forward, DFlash 2 draft trunk, and commit!
+    // Declared BEFORE `dflash` and `engine` so all `CUgraphExec` handles drop before `engine.ctx`.
+    fwd_graphs: HashMap<(usize, usize), GuardedStepGraph>,
+    draft_graphs: HashMap<(usize, usize, bool), GuardedStepGraph>,
+    commit_graphs: HashMap<(usize, usize, bool), GuardedStepGraph>,
     // IMPORTANT: `dflash` and `engine` MUST be declared LAST so all batch DeviceBuffers,
     // PinnedHostBuffers, CudaEvents, and CudaModules drop BEFORE `engine.ctx` (`cuCtxDestroy_v2`)!
     dflash: Option<DFlashRef<'a>>,
     engine: EngineRef<'a>,
+}
+
+impl Drop for Qwen4BatchEngine<'_> {
+    fn drop(&mut self) {
+        // Drain any asynchronous post-commit graph before freeing pools/scratch/graphs.
+        let _ = self.engine.stream.synchronize();
+    }
 }
 
 impl Qwen4BatchEngine<'static> {
@@ -2244,6 +2258,9 @@ impl<'a> Qwen4BatchEngine<'a> {
             d_df_ctx_pos,
             pool_bytes,
             scratch_bytes,
+            fwd_graphs: HashMap::new(),
+            draft_graphs: HashMap::new(),
+            commit_graphs: HashMap::new(),
             dflash,
             engine,
         })
@@ -2638,6 +2655,7 @@ impl<'a> Qwen4BatchEngine<'a> {
         t_total: usize,
         max_w: usize,
         run_lm_head: bool,
+        wait_ple_inside_layer1: bool,
     ) -> Result<()> {
         let t_i32 = t_total as i32;
         let c_i32 = c_streams as i32;
@@ -2665,7 +2683,9 @@ impl<'a> Qwen4BatchEngine<'a> {
 
             // Layer 1 PLE (BEFORE layers.1.attn_hc!)
             if l == 1 {
-                stream.wait_event(&self.ple_ready_ev)?;
+                if wait_ple_inside_layer1 {
+                    stream.wait_event(&self.ple_ready_ev)?;
+                }
                 self.engine.kernels.ple_dequant_fp8(
                     stream,
                     self.d_ple_fp8.device_ptr(),
@@ -3142,6 +3162,81 @@ impl<'a> Qwen4BatchEngine<'a> {
         Ok(())
     }
 
+    /// Launch (or lazily capture + cache) the CUDA Graph for `emit_batch_forward(c, c*spec_w, spec_w)`.
+    /// Waits on `self.ple_ready_ev` right before graph launch so `h2d_stream` PLE copy is complete.
+    unsafe fn launch_batch_forward_graphed(&mut self, c: usize, spec_w: usize) -> Result<()> {
+        self.engine.stream.wait_event(&self.ple_ready_ev)?;
+        let key = (c, spec_w);
+        if !self.fwd_graphs.contains_key(&key) {
+            if self.fwd_graphs.len() >= 16 {
+                self.engine.stream.synchronize()?;
+                self.fwd_graphs.clear();
+            }
+            let t_total = c * spec_w;
+            let graph = GuardedStepGraph::capture_plain(
+                &self.engine.ctx,
+                &self.engine.stream,
+                |s| {
+                    self.emit_batch_forward(s, c, t_total, spec_w, true, false)
+                        .map_err(|e| CudaError::InvalidArgument(e.to_string()))
+                },
+            )?;
+            self.fwd_graphs.insert(key, graph);
+        }
+        self.fwd_graphs[&key].launch(&self.engine.stream)?;
+        Ok(())
+    }
+
+    /// Emit all per-stream commit kernels (PLE conv, 30x GDN conv, 10x QSA tail, optional DFlash 2 ctx).
+    unsafe fn emit_commit_kernels(
+        &self,
+        stream: &CudaStream,
+        c: usize,
+        t_total: usize,
+        append_dflash_ctx: bool,
+    ) -> Result<()> {
+        let c_i32 = c as i32;
+        // 1. PLE 9-frame conv ring
+        self.batch_kernels.ple_batch_commit_conv_ring(
+            stream,
+            self.d_ple_u_norm.device_ptr(),
+            self.ple_conv_pool.device_ptr(),
+            self.d_stream_tok_off.device_ptr(),
+            self.d_stream_pos.device_ptr(),
+            self.d_stream_n_acc.device_ptr(),
+            c_i32,
+        )?;
+        // 2. 30x GDN 3-slot conv ring
+        for pool in &self.gdn_pools {
+            self.batch_kernels.gdn_batch_commit_conv_ring(
+                stream,
+                pool.verify_qkv.device_ptr(),
+                pool.conv_pool.device_ptr(),
+                self.d_stream_tok_off.device_ptr(),
+                self.d_stream_pos.device_ptr(),
+                self.d_stream_n_acc.device_ptr(),
+                c_i32,
+            )?;
+        }
+        // 3. 10x QSA tail_raw_k (SGLang #46125 immune!)
+        for pool in &self.qsa_pools {
+            self.batch_kernels.qsa_batch_indexer_commit_tail(
+                stream,
+                pool.verify_idx_k.device_ptr(),
+                pool.tail_pool.device_ptr(),
+                self.d_stream_tok_off.device_ptr(),
+                self.d_stream_pos.device_ptr(),
+                self.d_stream_n_acc.device_ptr(),
+                c_i32,
+            )?;
+        }
+        // 4. Batched DFlash 2 context tap append (for accepted tokens ONLY!)
+        if append_dflash_ctx && self.dflash.is_some() {
+            self.emit_dflash_append_ctx_batch(stream, t_total)?;
+        }
+        Ok(())
+    }
+
     /// Commit ONLY `n_acc[0..C-1]` accepted tokens per stream across PLE conv, 30x GDN conv + diary,
     /// 10x QSA tail_raw_k, host PLE hash states, and Batched DFlash 2 context KV rings!
     fn commit_batch_accepted(
@@ -3151,7 +3246,6 @@ impl<'a> Qwen4BatchEngine<'a> {
         append_dflash_ctx: bool,
     ) -> Result<()> {
         let c = per_stream_tokens.len();
-        let c_i32 = c as i32;
         for s in 0..c {
             ensure!(
                 self.stream_pos[s] + n_acc[s] <= self.config.max_seq_per_stream,
@@ -3162,77 +3256,61 @@ impl<'a> Qwen4BatchEngine<'a> {
             );
         }
 
+        let do_df = append_dflash_ctx && self.dflash.is_some();
+        let t_total: usize = per_stream_tokens.iter().map(|v| v.len()).sum();
+
         self.sync_meta_stage()?;
         {
             let dst = &mut self.pinned_stream_n_acc.as_mut_slice()[..c];
             for s in 0..c {
                 dst[s] = n_acc[s] as i32;
             }
-        }
-        let stream = &self.engine.stream;
-        unsafe {
-            self.d_stream_n_acc
-                .copy_from_host_async(stream, &self.pinned_stream_n_acc.as_slice()[..c])?;
-            // 1. PLE 9-frame conv ring
-            self.batch_kernels.ple_batch_commit_conv_ring(
-                stream,
-                self.d_ple_u_norm.device_ptr(),
-                self.ple_conv_pool.device_ptr(),
-                self.d_stream_tok_off.device_ptr(),
-                self.d_stream_pos.device_ptr(),
-                self.d_stream_n_acc.device_ptr(),
-                c_i32,
-            )?;
-            // 2. 30x GDN 3-slot conv ring
-            for pool in &self.gdn_pools {
-                self.batch_kernels.gdn_batch_commit_conv_ring(
-                    stream,
-                    pool.verify_qkv.device_ptr(),
-                    pool.conv_pool.device_ptr(),
-                    self.d_stream_tok_off.device_ptr(),
-                    self.d_stream_pos.device_ptr(),
-                    self.d_stream_n_acc.device_ptr(),
-                    c_i32,
-                )?;
-            }
-            // 3. 10x QSA tail_raw_k (SGLang #46125 immune!)
-            for pool in &self.qsa_pools {
-                self.batch_kernels.qsa_batch_indexer_commit_tail(
-                    stream,
-                    pool.verify_idx_k.device_ptr(),
-                    pool.tail_pool.device_ptr(),
-                    self.d_stream_tok_off.device_ptr(),
-                    self.d_stream_pos.device_ptr(),
-                    self.d_stream_n_acc.device_ptr(),
-                    c_i32,
-                )?;
-            }
-        }
-
-        // 4. Batched DFlash 2 context tap append (for accepted tokens ONLY!)
-        if append_dflash_ctx && self.dflash.is_some() {
-            let t_total: usize = per_stream_tokens.iter().map(|v| v.len()).sum();
-            {
-                let dst = &mut self.pinned_df_ctx_pos.as_mut_slice()[..t_total];
+            if do_df {
+                let dst_df = &mut self.pinned_df_ctx_pos.as_mut_slice()[..t_total];
                 let mut idx = 0usize;
                 for s in 0..c {
                     let p0 = self.stream_pos[s] as i32;
                     let na = n_acc[s];
                     for w in 0..per_stream_tokens[s].len() {
-                        dst[idx] = if w < na { p0 + w as i32 } else { -1 };
+                        dst_df[idx] = if w < na { p0 + w as i32 } else { -1 };
                         idx += 1;
                     }
                 }
             }
-            unsafe {
+        }
+        unsafe {
+            self.d_stream_n_acc.copy_from_host_async(
+                &self.engine.stream,
+                &self.pinned_stream_n_acc.as_slice()[..c],
+            )?;
+            if do_df {
                 self.d_df_ctx_pos.copy_from_host_async(
                     &self.engine.stream,
                     &self.pinned_df_ctx_pos.as_slice()[..t_total],
                 )?;
-                self.emit_dflash_append_ctx_batch(&self.engine.stream, t_total)?;
             }
         }
+        // Record meta_stage_ev immediately after the tiny H2D copies so next round's
+        // `sync_meta_stage()` does NOT stall waiting for the 55-kernel commit graph!
         self.record_meta_stage()?;
+
+        let key = (c, t_total, do_df);
+        if !self.commit_graphs.contains_key(&key) {
+            if self.commit_graphs.len() >= 16 {
+                self.engine.stream.synchronize()?;
+                self.commit_graphs.clear();
+            }
+            let graph = GuardedStepGraph::capture_plain(
+                &self.engine.ctx,
+                &self.engine.stream,
+                |s| unsafe {
+                    self.emit_commit_kernels(s, c, t_total, do_df)
+                        .map_err(|e| CudaError::InvalidArgument(e.to_string()))
+                },
+            )?;
+            self.commit_graphs.insert(key, graph);
+        }
+        self.commit_graphs[&key].launch(&self.engine.stream)?;
 
         // 5. Advance host PLE hash states, GDN diary pointers, and stream positions!
         for s in 0..c {
@@ -3354,11 +3432,12 @@ impl<'a> Qwen4BatchEngine<'a> {
         let c_i32 = c as i32;
 
         // 1. Stage `[C, B, 2048]` BF16 draft embeddings into race-free pinned buffer (QA-4 D13)
+        // Gather BF16 embeddings on CPU BEFORE `sync_meta_stage()` so host work overlaps with prior
+        // asynchronous `commit_graph` execution on GPU!
         if self.df_embed_stage_pending {
             self.df_embed_stage_ev.synchronize()?;
             self.df_embed_stage_pending = false;
         }
-        self.sync_meta_stage()?;
 
         let row_b = HIDDEN_SIZE * 2;
         let mut flat_df_toks = Vec::with_capacity(t_cb);
@@ -3370,6 +3449,8 @@ impl<'a> Qwen4BatchEngine<'a> {
         }
         let dst = &mut self.pinned_df_embed.as_mut_slice()[..t_cb * row_b];
         self.engine.host_embed.gather_bf16_bytes(&flat_df_toks, dst)?;
+
+        self.sync_meta_stage()?;
 
         // QA-2 (D8): Domain-separated draft seeds (`RNG_DOMAIN_DRAFT_PROPOSAL`) + monotonic `step_id`
         {
@@ -3386,9 +3467,14 @@ impl<'a> Qwen4BatchEngine<'a> {
             }
         }
 
-        let df = self.dflash.as_deref().expect("dflash required for draft_batch");
-        let stream = &self.engine.stream;
+        let use_full_lm = {
+            let df = self.dflash.as_deref().expect("dflash required for draft_batch");
+            df.hot_id_map.is_none()
+                || (t_slots >= 24 && matches!(self.engine.lm_head, GpuLinearWeight::Mxfp8 { tmap: Some(_), .. }))
+        };
+
         unsafe {
+            let stream = &self.engine.stream;
             self.d_df_h_in
                 .copy_from_host_async(stream, &self.pinned_df_embed.as_slice()[..t_cb * row_b])?;
             self.d_stream_pos
@@ -3399,326 +3485,35 @@ impl<'a> Qwen4BatchEngine<'a> {
                 .copy_from_host_async(stream, &self.pinned_stream_step_ids.as_slice()[..c])?;
             self.d_stream_seeds
                 .copy_from_host_async(stream, &self.pinned_stream_seeds.as_slice()[..c])?;
+        }
+        self.df_embed_stage_ev.record(&self.engine.stream)?;
+        self.df_embed_stage_pending = true;
+        self.record_meta_stage()?;
 
-            // 2. 5 Causal Batched 967-TFLOPS TMA MXFP8 DFlash 2 Layers!
-            for l in 0..DF_LAYERS {
-                let ly = &df.layers[l];
-                let mx = &self.df_mxfp8_layers[l];
-                let kv = &self.df_kv_pools[l];
-                let h_in = if l == 0 {
-                    self.d_df_h_in.device_ptr()
-                } else {
-                    self.d_df_h.device_ptr()
-                };
-
-                df.kernels.rmsnorm_plain(
-                    stream,
-                    h_in,
-                    ly.in_ln.device_ptr(),
-                    self.d_df_h_norm.device_ptr(),
-                    t_cb_i32,
-                    RMS_EPS,
-                )?;
-                if t_cb > 8 {
-                    self.engine.kernels.qwen4_gemm_bf16_tc(
-                        stream,
-                        self.d_df_h_norm.device_ptr(),
-                        ly.ac_proj.device_ptr(),
-                        self.d_df_conv_delta.device_ptr(),
-                        t_cb_i32,
-                        512,
-                        HIDDEN_SIZE as i32,
-                        false,
-                    )?;
-                } else {
-                    df.kernels.gemv_bf16_b8(
-                        stream,
-                        self.d_df_h_norm.device_ptr(),
-                        ly.ac_proj.device_ptr(),
-                        self.d_df_conv_delta.device_ptr(),
-                        t_cb_i32,
-                        512,
-                        HIDDEN_SIZE as i32,
-                        false,
-                    )?;
-                }
-                self.batch_kernels.df_batch_grouped_dyn_conv(
-                    stream,
-                    self.d_df_h_norm.device_ptr(),
-                    self.d_df_conv_delta.device_ptr(),
-                    ly.ac_base.device_ptr(),
-                    0,
-                    self.d_df_conv_out.device_ptr(),
-                    b_i32,
-                    0,
-                    0,
-                    c_i32,
-                )?;
-                self.engine.kernels.quantize_bf16_to_mxfp8_fast(
-                    stream,
-                    self.d_df_conv_out.device_ptr(),
-                    self.d_act_q.device_ptr(),
-                    self.d_act_s.device_ptr(),
-                    t_cb_i32,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.engine.kernels.dense_tma_mxfp8_bf16(
-                    stream,
-                    &self.tmap_act_2048,
-                    &mx.tmap_qkv,
-                    self.d_act_s.device_ptr(),
-                    mx.qkv_s.device_ptr(),
-                    self.d_df_qkv.device_ptr(),
-                    t_cb_i32,
-                    2560,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.batch_kernels.df_batch_draft_qk_norm_rope(
-                    stream,
-                    self.d_df_qkv.device_ptr(),
-                    ly.q_norm.device_ptr(),
-                    ly.k_norm.device_ptr(),
-                    self.d_df_q.device_ptr(),
-                    self.d_df_k.device_ptr(),
-                    self.d_df_v.device_ptr(),
-                    self.d_stream_pos.device_ptr(),
-                    b_i32,
-                    RMS_EPS,
-                    c_i32,
-                )?;
-                self.batch_kernels.df_batch_causal_swa_attn(
-                    stream,
-                    self.d_df_q.device_ptr(),
-                    self.d_df_k.device_ptr(),
-                    self.d_df_v.device_ptr(),
-                    kv.k_ring.device_ptr(),
-                    kv.v_ring.device_ptr(),
-                    self.d_df_attn.device_ptr(),
-                    self.d_stream_pos.device_ptr(),
-                    b_i32,
-                    self.config.swa_cap as i32,
-                    c_i32,
-                )?;
-                self.engine.kernels.quantize_bf16_to_mxfp8_fast(
-                    stream,
-                    self.d_df_attn.device_ptr(),
-                    self.d_act_q.device_ptr(),
-                    self.d_act_s.device_ptr(),
-                    t_cb_i32,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.engine.kernels.dense_tma_mxfp8_bf16(
-                    stream,
-                    &self.tmap_act_2048,
-                    &mx.tmap_o,
-                    self.d_act_s.device_ptr(),
-                    mx.o_s.device_ptr(),
-                    self.d_df_conv_out.device_ptr(),
-                    t_cb_i32,
-                    HIDDEN_SIZE as i32,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.batch_kernels.df_batch_grouped_dyn_conv(
-                    stream,
-                    self.d_df_conv_out.device_ptr(),
-                    self.d_df_conv_delta.device_ptr(),
-                    ly.ac_base.device_ptr(),
-                    h_in,
-                    self.d_df_h.device_ptr(),
-                    b_i32,
-                    1,
-                    1,
-                    c_i32,
-                )?;
-
-                // MLP block (concatenated Gate+Up [12288, 2048] -> fused SwiGLU+MXFP8 -> Down [2048, 6144]!)
-                df.kernels.rmsnorm_plain(
-                    stream,
-                    self.d_df_h.device_ptr(),
-                    ly.post_ln.device_ptr(),
-                    self.d_df_h_norm.device_ptr(),
-                    t_cb_i32,
-                    RMS_EPS,
-                )?;
-                if t_cb > 8 {
-                    self.engine.kernels.qwen4_gemm_bf16_tc(
-                        stream,
-                        self.d_df_h_norm.device_ptr(),
-                        ly.mc_proj.device_ptr(),
-                        self.d_df_conv_delta.device_ptr(),
-                        t_cb_i32,
-                        512,
-                        HIDDEN_SIZE as i32,
-                        false,
-                    )?;
-                } else {
-                    df.kernels.gemv_bf16_b8(
-                        stream,
-                        self.d_df_h_norm.device_ptr(),
-                        ly.mc_proj.device_ptr(),
-                        self.d_df_conv_delta.device_ptr(),
-                        t_cb_i32,
-                        512,
-                        HIDDEN_SIZE as i32,
-                        false,
-                    )?;
-                }
-                self.batch_kernels.df_batch_grouped_dyn_conv(
-                    stream,
-                    self.d_df_h_norm.device_ptr(),
-                    self.d_df_conv_delta.device_ptr(),
-                    ly.mc_base.device_ptr(),
-                    0,
-                    self.d_df_conv_out.device_ptr(),
-                    b_i32,
-                    0,
-                    0,
-                    c_i32,
-                )?;
-                self.engine.kernels.quantize_bf16_to_mxfp8_fast(
-                    stream,
-                    self.d_df_conv_out.device_ptr(),
-                    self.d_act_q.device_ptr(),
-                    self.d_act_s.device_ptr(),
-                    t_cb_i32,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.engine.kernels.dense_tma_mxfp8_bf16(
-                    stream,
-                    &self.tmap_act_2048,
-                    &mx.tmap_gu,
-                    self.d_act_s.device_ptr(),
-                    mx.gu_s.device_ptr(),
-                    self.d_gdn_qkvz.device_ptr(), // idle [T, 12288] BF16 scratch!
-                    t_cb_i32,
-                    (2 * DF_I) as i32,
-                    HIDDEN_SIZE as i32,
-                )?;
-                self.batch_kernels.df_batch_swiglu_bf16_to_mxfp8(
-                    stream,
-                    self.d_gdn_qkvz.device_ptr(),
-                    self.d_act_q.device_ptr(),
-                    self.d_act_s.device_ptr(),
-                    t_cb_i32,
-                    DF_I as i32,
-                )?;
-                self.engine.kernels.dense_tma_mxfp8_bf16(
-                    stream,
-                    &self.tmap_act_6144,
-                    &mx.tmap_down,
-                    self.d_act_s.device_ptr(),
-                    mx.down_s.device_ptr(),
-                    self.d_df_conv_out.device_ptr(),
-                    t_cb_i32,
-                    HIDDEN_SIZE as i32,
-                    DF_I as i32,
-                )?;
-                self.batch_kernels.df_batch_grouped_dyn_conv(
-                    stream,
-                    self.d_df_conv_out.device_ptr(),
-                    self.d_df_conv_delta.device_ptr(),
-                    ly.mc_base.device_ptr(),
-                    self.d_df_h.device_ptr(),
-                    self.d_df_h.device_ptr(),
-                    b_i32,
-                    1,
-                    1,
-                    c_i32,
-                )?;
+        // 2+3. Graphed 5-layer Batched DFlash 2 trunk + LM head + Top-16!
+        let draft_key = (c, block_w, use_full_lm);
+        if !self.draft_graphs.contains_key(&draft_key) {
+            if self.draft_graphs.len() >= 16 {
+                self.engine.stream.synchronize()?;
+                self.draft_graphs.clear();
             }
-
-            // 3. Final norm + pack draft slots [C*(B-1), 2048] + Full-Vocab OR Hot-Vocab Top-16 + Selector!
-            df.kernels.rmsnorm_plain(
-                stream,
-                self.d_df_h.device_ptr(),
-                df.final_norm.device_ptr(),
-                self.d_df_h.device_ptr(),
-                t_cb_i32,
-                RMS_EPS,
+            let graph = GuardedStepGraph::capture_plain(
+                &self.engine.ctx,
+                &self.engine.stream,
+                |stream| unsafe {
+                    self.emit_draft_trunk(stream, c, block_w, t_cb_i32, t_slots_i32, b_i32, c_i32, use_full_lm)
+                        .map_err(|e| CudaError::InvalidArgument(e.to_string()))
+                },
             )?;
-            self.batch_kernels.df_batch_pack_draft_slots(
-                stream,
-                self.d_df_h.device_ptr(),
-                self.d_df_slots.device_ptr(),
-                b_i32,
-                c_i32,
-            )?;
-            if t_slots > 8 {
-                self.engine.kernels.qwen4_gemm_bf16_tc(
-                    stream,
-                    self.d_df_slots.device_ptr(),
-                    df.sel_hp.device_ptr(),
-                    self.d_df_h_proj.device_ptr(),
-                    t_slots_i32,
-                    256,
-                    HIDDEN_SIZE as i32,
-                    true,
-                )?;
-            } else {
-                df.kernels.gemv_bf16_b8(
-                    stream,
-                    self.d_df_slots.device_ptr(),
-                    df.sel_hp.device_ptr(),
-                    self.d_df_h_proj.device_ptr(),
-                    t_slots_i32,
-                    256,
-                    HIDDEN_SIZE as i32,
-                    true,
-                )?;
-            }
+            self.draft_graphs.insert(draft_key, graph);
+        }
+        self.draft_graphs[&draft_key].launch(&self.engine.stream)?;
 
-            // QA-4 (D12): Select full-vocab LM head whenever `hot_id_map` is absent (`hot_vocab=248320`)
-            // OR when `t_slots >= 24` with TMA MXFP8 `lm_head` (zero panic on full-vocab mode!).
-            let use_full_lm = df.hot_id_map.is_none()
-                || (t_slots >= 24 && matches!(self.engine.lm_head, GpuLinearWeight::Mxfp8 { tmap: Some(_), .. }));
-            if use_full_lm {
-                self.emit_dense_batch(
-                    stream,
-                    &self.engine.lm_head,
-                    self.d_df_slots.device_ptr(),
-                    self.d_logits_bf16.device_ptr(),
-                    t_slots_i32,
-                    false,
-                )?;
-                self.batch_kernels.lm_bf16_topk16(
-                    stream,
-                    self.d_logits_bf16.device_ptr(),
-                    self.d_df_cand_vals.device_ptr(),
-                    self.d_df_cand_ids.device_ptr(),
-                    t_slots_i32,
-                    VOCAB_SIZE as i32,
-                )?;
-            } else {
-                let (hot_ids, hot_q, hot_s, hot_s2) = (
-                    df.hot_id_map.as_ref().expect("hot_id_map checked above"),
-                    df.hot_lm_q.as_ref().expect("hot_lm_q present"),
-                    df.hot_lm_s.as_ref().expect("hot_lm_s present"),
-                    df.hot_lm_s2.as_ref().expect("hot_lm_s2 present"),
-                );
-                self.batch_kernels.df_batch_bf16_to_f16_scale(
-                    stream,
-                    self.d_df_slots.device_ptr(),
-                    self.d_df_x_f16.device_ptr(),
-                    t_slots_i32 * HIDDEN_SIZE as i32,
-                )?;
-                self.batch_kernels.df_batch_hot_vocab_nvfp4_topk16(
-                    stream,
-                    self.d_df_x_f16.device_ptr(),
-                    hot_q.device_ptr(),
-                    hot_s.device_ptr(),
-                    hot_s2.device_ptr(),
-                    hot_ids.device_ptr(),
-                    self.d_df_part_vals.device_ptr(),
-                    self.d_df_part_ids.device_ptr(),
-                    self.d_df_cand_vals.device_ptr(),
-                    self.d_df_cand_ids.device_ptr(),
-                    t_slots_i32,
-                    df.hot_v as i32,
-                )?;
-            }
-            // QA-2 (D9): ALWAYS pass `d_verify_descs` so greedy/point-mass descriptors are populated!
+        // QA-2 (D9): ALWAYS pass `d_verify_descs` so greedy/point-mass descriptors are populated!
+        let df = self.dflash.as_deref().expect("dflash required for draft_batch");
+        unsafe {
             self.batch_kernels.df_batch_candidate_selector(
-                stream,
+                &self.engine.stream,
                 self.d_df_h_proj.device_ptr(),
                 df.sel_pred.device_ptr(),
                 df.sel_succ.device_ptr(),
@@ -3734,9 +3529,6 @@ impl<'a> Qwen4BatchEngine<'a> {
                 c_i32,
             )?;
         }
-        self.df_embed_stage_ev.record(&self.engine.stream)?;
-        self.df_embed_stage_pending = true;
-        self.record_meta_stage()?;
 
         self.engine.stream.synchronize()?;
         self.df_embed_stage_pending = false;
@@ -3746,6 +3538,336 @@ impl<'a> Qwen4BatchEngine<'a> {
         Ok((0..c)
             .map(|s| flat_drafts[s * block_w..(s + 1) * block_w].to_vec())
             .collect())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn emit_draft_trunk(
+        &self,
+        stream: &CudaStream,
+        c: usize,
+        block_w: usize,
+        t_cb_i32: i32,
+        t_slots_i32: i32,
+        b_i32: i32,
+        c_i32: i32,
+        use_full_lm: bool,
+    ) -> Result<()> {
+        let df = self.dflash.as_deref().expect("dflash required for draft_batch");
+        let t_cb = c * block_w;
+        let t_slots = c * (block_w - 1);
+        // 2. 5 Causal Batched 967-TFLOPS TMA MXFP8 DFlash 2 Layers!
+        for l in 0..DF_LAYERS {
+            let ly = &df.layers[l];
+            let mx = &self.df_mxfp8_layers[l];
+            let kv = &self.df_kv_pools[l];
+            let h_in = if l == 0 {
+                self.d_df_h_in.device_ptr()
+            } else {
+                self.d_df_h.device_ptr()
+            };
+
+            df.kernels.rmsnorm_plain(
+                stream,
+                h_in,
+                ly.in_ln.device_ptr(),
+                self.d_df_h_norm.device_ptr(),
+                t_cb_i32,
+                RMS_EPS,
+            )?;
+            if t_cb > 8 {
+                self.engine.kernels.qwen4_gemm_bf16_tc(
+                    stream,
+                    self.d_df_h_norm.device_ptr(),
+                    ly.ac_proj.device_ptr(),
+                    self.d_df_conv_delta.device_ptr(),
+                    t_cb_i32,
+                    512,
+                    HIDDEN_SIZE as i32,
+                    false,
+                )?;
+            } else {
+                df.kernels.gemv_bf16_b8(
+                    stream,
+                    self.d_df_h_norm.device_ptr(),
+                    ly.ac_proj.device_ptr(),
+                    self.d_df_conv_delta.device_ptr(),
+                    t_cb_i32,
+                    512,
+                    HIDDEN_SIZE as i32,
+                    false,
+                )?;
+            }
+            self.batch_kernels.df_batch_grouped_dyn_conv(
+                stream,
+                self.d_df_h_norm.device_ptr(),
+                self.d_df_conv_delta.device_ptr(),
+                ly.ac_base.device_ptr(),
+                0,
+                self.d_df_conv_out.device_ptr(),
+                b_i32,
+                0,
+                0,
+                c_i32,
+            )?;
+            self.engine.kernels.quantize_bf16_to_mxfp8_fast(
+                stream,
+                self.d_df_conv_out.device_ptr(),
+                self.d_act_q.device_ptr(),
+                self.d_act_s.device_ptr(),
+                t_cb_i32,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.engine.kernels.dense_tma_mxfp8_bf16(
+                stream,
+                &self.tmap_act_2048,
+                &mx.tmap_qkv,
+                self.d_act_s.device_ptr(),
+                mx.qkv_s.device_ptr(),
+                self.d_df_qkv.device_ptr(),
+                t_cb_i32,
+                2560,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.batch_kernels.df_batch_draft_qk_norm_rope(
+                stream,
+                self.d_df_qkv.device_ptr(),
+                ly.q_norm.device_ptr(),
+                ly.k_norm.device_ptr(),
+                self.d_df_q.device_ptr(),
+                self.d_df_k.device_ptr(),
+                self.d_df_v.device_ptr(),
+                self.d_stream_pos.device_ptr(),
+                b_i32,
+                RMS_EPS,
+                c_i32,
+            )?;
+            self.batch_kernels.df_batch_causal_swa_attn(
+                stream,
+                self.d_df_q.device_ptr(),
+                self.d_df_k.device_ptr(),
+                self.d_df_v.device_ptr(),
+                kv.k_ring.device_ptr(),
+                kv.v_ring.device_ptr(),
+                self.d_df_attn.device_ptr(),
+                self.d_stream_pos.device_ptr(),
+                b_i32,
+                self.config.swa_cap as i32,
+                c_i32,
+            )?;
+            self.engine.kernels.quantize_bf16_to_mxfp8_fast(
+                stream,
+                self.d_df_attn.device_ptr(),
+                self.d_act_q.device_ptr(),
+                self.d_act_s.device_ptr(),
+                t_cb_i32,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.engine.kernels.dense_tma_mxfp8_bf16(
+                stream,
+                &self.tmap_act_2048,
+                &mx.tmap_o,
+                self.d_act_s.device_ptr(),
+                mx.o_s.device_ptr(),
+                self.d_df_conv_out.device_ptr(),
+                t_cb_i32,
+                HIDDEN_SIZE as i32,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.batch_kernels.df_batch_grouped_dyn_conv(
+                stream,
+                self.d_df_conv_out.device_ptr(),
+                self.d_df_conv_delta.device_ptr(),
+                ly.ac_base.device_ptr(),
+                h_in,
+                self.d_df_h.device_ptr(),
+                b_i32,
+                1,
+                1,
+                c_i32,
+            )?;
+
+            // MLP block (concatenated Gate+Up [12288, 2048] -> fused SwiGLU+MXFP8 -> Down [2048, 6144]!)
+            df.kernels.rmsnorm_plain(
+                stream,
+                self.d_df_h.device_ptr(),
+                ly.post_ln.device_ptr(),
+                self.d_df_h_norm.device_ptr(),
+                t_cb_i32,
+                RMS_EPS,
+            )?;
+            if t_cb > 8 {
+                self.engine.kernels.qwen4_gemm_bf16_tc(
+                    stream,
+                    self.d_df_h_norm.device_ptr(),
+                    ly.mc_proj.device_ptr(),
+                    self.d_df_conv_delta.device_ptr(),
+                    t_cb_i32,
+                    512,
+                    HIDDEN_SIZE as i32,
+                    false,
+                )?;
+            } else {
+                df.kernels.gemv_bf16_b8(
+                    stream,
+                    self.d_df_h_norm.device_ptr(),
+                    ly.mc_proj.device_ptr(),
+                    self.d_df_conv_delta.device_ptr(),
+                    t_cb_i32,
+                    512,
+                    HIDDEN_SIZE as i32,
+                    false,
+                )?;
+            }
+            self.batch_kernels.df_batch_grouped_dyn_conv(
+                stream,
+                self.d_df_h_norm.device_ptr(),
+                self.d_df_conv_delta.device_ptr(),
+                ly.mc_base.device_ptr(),
+                0,
+                self.d_df_conv_out.device_ptr(),
+                b_i32,
+                0,
+                0,
+                c_i32,
+            )?;
+            self.engine.kernels.quantize_bf16_to_mxfp8_fast(
+                stream,
+                self.d_df_conv_out.device_ptr(),
+                self.d_act_q.device_ptr(),
+                self.d_act_s.device_ptr(),
+                t_cb_i32,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.engine.kernels.dense_tma_mxfp8_bf16(
+                stream,
+                &self.tmap_act_2048,
+                &mx.tmap_gu,
+                self.d_act_s.device_ptr(),
+                mx.gu_s.device_ptr(),
+                self.d_gdn_qkvz.device_ptr(), // idle [T, 12288] BF16 scratch!
+                t_cb_i32,
+                (2 * DF_I) as i32,
+                HIDDEN_SIZE as i32,
+            )?;
+            self.batch_kernels.df_batch_swiglu_bf16_to_mxfp8(
+                stream,
+                self.d_gdn_qkvz.device_ptr(),
+                self.d_act_q.device_ptr(),
+                self.d_act_s.device_ptr(),
+                t_cb_i32,
+                DF_I as i32,
+            )?;
+            self.engine.kernels.dense_tma_mxfp8_bf16(
+                stream,
+                &self.tmap_act_6144,
+                &mx.tmap_down,
+                self.d_act_s.device_ptr(),
+                mx.down_s.device_ptr(),
+                self.d_df_conv_out.device_ptr(),
+                t_cb_i32,
+                HIDDEN_SIZE as i32,
+                DF_I as i32,
+            )?;
+            self.batch_kernels.df_batch_grouped_dyn_conv(
+                stream,
+                self.d_df_conv_out.device_ptr(),
+                self.d_df_conv_delta.device_ptr(),
+                ly.mc_base.device_ptr(),
+                self.d_df_h.device_ptr(),
+                self.d_df_h.device_ptr(),
+                b_i32,
+                1,
+                1,
+                c_i32,
+            )?;
+        }
+
+        // 3. Final norm + pack draft slots [C*(B-1), 2048] + Full-Vocab OR Hot-Vocab Top-16!
+        df.kernels.rmsnorm_plain(
+            stream,
+            self.d_df_h.device_ptr(),
+            df.final_norm.device_ptr(),
+            self.d_df_h.device_ptr(),
+            t_cb_i32,
+            RMS_EPS,
+        )?;
+        self.batch_kernels.df_batch_pack_draft_slots(
+            stream,
+            self.d_df_h.device_ptr(),
+            self.d_df_slots.device_ptr(),
+            b_i32,
+            c_i32,
+        )?;
+        if t_slots > 8 {
+            self.engine.kernels.qwen4_gemm_bf16_tc(
+                stream,
+                self.d_df_slots.device_ptr(),
+                df.sel_hp.device_ptr(),
+                self.d_df_h_proj.device_ptr(),
+                t_slots_i32,
+                256,
+                HIDDEN_SIZE as i32,
+                true,
+            )?;
+        } else {
+            df.kernels.gemv_bf16_b8(
+                stream,
+                self.d_df_slots.device_ptr(),
+                df.sel_hp.device_ptr(),
+                self.d_df_h_proj.device_ptr(),
+                t_slots_i32,
+                256,
+                HIDDEN_SIZE as i32,
+                true,
+            )?;
+        }
+
+        if use_full_lm {
+            self.emit_dense_batch(
+                stream,
+                &self.engine.lm_head,
+                self.d_df_slots.device_ptr(),
+                self.d_logits_bf16.device_ptr(),
+                t_slots_i32,
+                false,
+            )?;
+            self.batch_kernels.lm_bf16_topk16(
+                stream,
+                self.d_logits_bf16.device_ptr(),
+                self.d_df_cand_vals.device_ptr(),
+                self.d_df_cand_ids.device_ptr(),
+                t_slots_i32,
+                VOCAB_SIZE as i32,
+            )?;
+        } else {
+            let (hot_ids, hot_q, hot_s, hot_s2) = (
+                df.hot_id_map.as_ref().expect("hot_id_map checked above"),
+                df.hot_lm_q.as_ref().expect("hot_lm_q present"),
+                df.hot_lm_s.as_ref().expect("hot_lm_s present"),
+                df.hot_lm_s2.as_ref().expect("hot_lm_s2 present"),
+            );
+            self.batch_kernels.df_batch_bf16_to_f16_scale(
+                stream,
+                self.d_df_slots.device_ptr(),
+                self.d_df_x_f16.device_ptr(),
+                t_slots_i32 * HIDDEN_SIZE as i32,
+            )?;
+            self.batch_kernels.df_batch_hot_vocab_nvfp4_topk16(
+                stream,
+                self.d_df_x_f16.device_ptr(),
+                hot_q.device_ptr(),
+                hot_s.device_ptr(),
+                hot_s2.device_ptr(),
+                hot_ids.device_ptr(),
+                self.d_df_part_vals.device_ptr(),
+                self.d_df_part_ids.device_ptr(),
+                self.d_df_cand_vals.device_ptr(),
+                self.d_df_cand_ids.device_ptr(),
+                t_slots_i32,
+                df.hot_v as i32,
+            )?;
+        }
+        Ok(())
     }
 
     /// Prefill `C` prompts (heterogeneous lengths supported!) into isolated stream slots `0..C-1`.
@@ -3834,7 +3956,7 @@ impl<'a> Qwen4BatchEngine<'a> {
                 self.d_stream_prev_k.copy_from_host_async(stream, &self.pinned_stream_prev_k.as_slice()[..c])?;
                 self.d_stream_rd_slot.copy_from_host_async(stream, &self.pinned_stream_rd_slot.as_slice()[..c])?;
                 let max_w = stream_w.iter().copied().max().unwrap_or(1).max(1) as usize;
-                self.emit_batch_forward(stream, c, t_total, max_w, need_lm)?;
+                self.emit_batch_forward(stream, c, t_total, max_w, need_lm, true)?;
                 if need_lm {
                     self.batch_kernels.lm_bf16_argmax(
                         stream,
@@ -3976,8 +4098,8 @@ impl<'a> Qwen4BatchEngine<'a> {
                 srd[s] = self.stream_rd_slot[s] as i32;
             }
         }
-        let stream = &self.engine.stream;
         unsafe {
+            let stream = &self.engine.stream;
             self.d_tok_stream.copy_from_host_async(stream, &self.pinned_tok_stream.as_slice()[..c])?;
             self.d_tok_pos.copy_from_host_async(stream, &self.pinned_tok_pos.as_slice()[..c])?;
             self.d_tok_local_w.copy_from_host_async(stream, &self.pinned_tok_local_w.as_slice()[..c])?;
@@ -3986,9 +4108,11 @@ impl<'a> Qwen4BatchEngine<'a> {
             self.d_stream_pos.copy_from_host_async(stream, &self.pinned_stream_pos.as_slice()[..c])?;
             self.d_stream_prev_k.copy_from_host_async(stream, &self.pinned_stream_prev_k.as_slice()[..c])?;
             self.d_stream_rd_slot.copy_from_host_async(stream, &self.pinned_stream_rd_slot.as_slice()[..c])?;
-            self.emit_batch_forward(stream, c, c, 1, true)?;
+            self.meta_stage_ev.record(stream)?;
+            self.meta_stage_pending = true;
+            self.launch_batch_forward_graphed(c, 1)?;
             self.batch_kernels.lm_bf16_argmax(
-                stream,
+                &self.engine.stream,
                 self.d_logits_bf16.device_ptr(),
                 self.d_argmax.device_ptr(),
                 c as i32,
@@ -4003,8 +4127,6 @@ impl<'a> Qwen4BatchEngine<'a> {
         // QA-3 (D14): Keep DFlash 2 context rings continuous across W=1 fallback steps!
         let append_df = self.dflash.is_some();
         self.commit_batch_accepted(&single_slices, &n_acc, append_df)?;
-        self.engine.stream.synchronize()?;
-        self.meta_stage_pending = false;
         Ok(next_toks)
     }
 
@@ -4044,7 +4166,6 @@ impl<'a> Qwen4BatchEngine<'a> {
         let greedy = is_greedy_temp(temperature);
         let d_temp = if !greedy { draft_temp } else { 0.0 };
         let drafts = self.draft_batch(cur_anchors, spec_w, d_temp, seeds)?;
-        self.engine.stream.synchronize()?;
         let draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
 
         // 2. Single-Pass Saturated-Union Target Verify (`T_total = C * W`)
@@ -4079,8 +4200,8 @@ impl<'a> Qwen4BatchEngine<'a> {
                 }
             }
         }
-        let stream = &self.engine.stream;
         unsafe {
+            let stream = &self.engine.stream;
             self.d_tok_stream.copy_from_host_async(stream, &self.pinned_tok_stream.as_slice()[..t_total])?;
             self.d_tok_pos.copy_from_host_async(stream, &self.pinned_tok_pos.as_slice()[..t_total])?;
             self.d_tok_local_w.copy_from_host_async(stream, &self.pinned_tok_local_w.as_slice()[..t_total])?;
@@ -4089,7 +4210,9 @@ impl<'a> Qwen4BatchEngine<'a> {
             self.d_stream_pos.copy_from_host_async(stream, &self.pinned_stream_pos.as_slice()[..c])?;
             self.d_stream_prev_k.copy_from_host_async(stream, &self.pinned_stream_prev_k.as_slice()[..c])?;
             self.d_stream_rd_slot.copy_from_host_async(stream, &self.pinned_stream_rd_slot.as_slice()[..c])?;
-            self.emit_batch_forward(stream, c, t_total, spec_w, true)?;
+            self.meta_stage_ev.record(stream)?;
+            self.meta_stage_pending = true;
+            self.launch_batch_forward_graphed(c, spec_w)?;
         }
 
         let mut n_acc = vec![1usize; c];
@@ -4097,7 +4220,7 @@ impl<'a> Qwen4BatchEngine<'a> {
         if greedy {
             unsafe {
                 self.batch_kernels.lm_bf16_argmax(
-                    stream,
+                    &self.engine.stream,
                     self.d_logits_bf16.device_ptr(),
                     self.d_argmax.device_ptr(),
                     t_total as i32,
@@ -4161,11 +4284,9 @@ impl<'a> Qwen4BatchEngine<'a> {
         }
         let verify_ms = t_v0.elapsed().as_secs_f64() * 1000.0;
 
-        // 3. Lazy Per-Stream Commit + Batched DFlash 2 Context Tap Append
+        // 3. Lazy Per-Stream Commit + Batched DFlash 2 Context Tap Append (async graphed, overlaps next draft!)
         let t_c0 = Instant::now();
         self.commit_batch_accepted(&slice_refs, &n_acc, true)?;
-        self.engine.stream.synchronize()?;
-        self.meta_stage_pending = false;
         let commit_ms = t_c0.elapsed().as_secs_f64() * 1000.0;
 
         let mut emitted = Vec::with_capacity(c);
@@ -4243,6 +4364,7 @@ impl<'a> Qwen4BatchEngine<'a> {
             }
             rounds += 1;
         }
+        self.engine.stream.synchronize()?;
         let wall_ms = t_all.elapsed().as_secs_f64() * 1000.0;
         let (w_g, p_g, s_g) = self.vram_summary_gib();
 
@@ -4342,7 +4464,7 @@ impl<'a> Qwen4BatchEngine<'a> {
             self.d_stream_prev_k.copy_from_host_async(stream, &self.pinned_stream_prev_k.as_slice()[..c])?;
             self.d_stream_rd_slot.copy_from_host_async(stream, &self.pinned_stream_rd_slot.as_slice()[..c])?;
             // Warmup 1 pass
-            self.emit_batch_forward(stream, c, t_total, w, true)?;
+            self.emit_batch_forward(stream, c, t_total, w, true, true)?;
         }
         stream.synchronize()?;
         self.meta_stage_pending = false;
@@ -5048,8 +5170,8 @@ impl<'a> Qwen4BatchEngine<'a> {
                 ed[s] = LeviathanRowDesc::leaf();
             }
         }
-        let stream = &self.engine.stream;
         unsafe {
+            let stream = &self.engine.stream;
             self.d_tok_stream.copy_from_host_async(stream, &self.pinned_tok_stream.as_slice()[..c])?;
             self.d_tok_pos.copy_from_host_async(stream, &self.pinned_tok_pos.as_slice()[..c])?;
             self.d_tok_local_w.copy_from_host_async(stream, &self.pinned_tok_local_w.as_slice()[..c])?;
@@ -5063,10 +5185,12 @@ impl<'a> Qwen4BatchEngine<'a> {
             self.d_stream_greedy.copy_from_host_async(stream, &self.pinned_stream_greedy.as_slice()[..c])?;
             self.d_stream_seeds.copy_from_host_async(stream, &self.pinned_stream_seeds.as_slice()[..c])?;
             self.d_verify_descs.copy_from_host_async(stream, &self.pinned_empty_descs.as_slice()[..c])?;
-            self.emit_batch_forward(stream, c, c, 1, true)?;
+            self.meta_stage_ev.record(stream)?;
+            self.meta_stage_pending = true;
+            self.launch_batch_forward_graphed(c, 1)?;
             // ONE single-launch heterogeneous verifier for ALL greedy + arbitrary (T, top_p) streams!
             self.batch_kernels.block_verify_bf16_mixed(
-                stream,
+                &self.engine.stream,
                 self.d_logits_bf16.device_ptr(),
                 self.d_verify_descs.device_ptr(),
                 self.d_verify_row_info.device_ptr(),
@@ -5095,8 +5219,6 @@ impl<'a> Qwen4BatchEngine<'a> {
         let n_acc = vec![1usize; c];
         let append_df = self.dflash.is_some();
         self.commit_batch_accepted(&single_slices, &n_acc, append_df)?;
-        self.engine.stream.synchronize()?;
-        self.meta_stage_pending = false;
         Ok(next_toks)
     }
 
@@ -5148,7 +5270,6 @@ impl<'a> Qwen4BatchEngine<'a> {
         let any_sampled = temps.iter().any(|&t| !is_greedy_temp(t));
         let d_temp = if any_sampled { draft_temp } else { 0.0 };
         let drafts = self.draft_batch(cur_anchors, spec_w, d_temp, seeds)?;
-        self.engine.stream.synchronize()?;
         let draft_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
 
         let t_v0 = Instant::now();
@@ -5190,8 +5311,8 @@ impl<'a> Qwen4BatchEngine<'a> {
                 }
             }
         }
-        let stream = &self.engine.stream;
         unsafe {
+            let stream = &self.engine.stream;
             self.d_tok_stream.copy_from_host_async(stream, &self.pinned_tok_stream.as_slice()[..t_total])?;
             self.d_tok_pos.copy_from_host_async(stream, &self.pinned_tok_pos.as_slice()[..t_total])?;
             self.d_tok_local_w.copy_from_host_async(stream, &self.pinned_tok_local_w.as_slice()[..t_total])?;
@@ -5204,10 +5325,12 @@ impl<'a> Qwen4BatchEngine<'a> {
             self.d_stream_top_p.copy_from_host_async(stream, &self.pinned_stream_top_p.as_slice()[..c])?;
             self.d_stream_greedy.copy_from_host_async(stream, &self.pinned_stream_greedy.as_slice()[..c])?;
             self.d_stream_seeds.copy_from_host_async(stream, &self.pinned_stream_seeds.as_slice()[..c])?;
-            self.emit_batch_forward(stream, c, t_total, spec_w, true)?;
+            self.meta_stage_ev.record(stream)?;
+            self.meta_stage_pending = true;
+            self.launch_batch_forward_graphed(c, spec_w)?;
             // QA-2 (D9): ONE single-launch heterogeneous BlockVerify covering ALL greedy + sampled streams!
             self.batch_kernels.block_verify_bf16_mixed(
-                stream,
+                &self.engine.stream,
                 self.d_logits_bf16.device_ptr(),
                 self.d_verify_descs.device_ptr(),
                 self.d_verify_row_info.device_ptr(),
@@ -5242,8 +5365,6 @@ impl<'a> Qwen4BatchEngine<'a> {
 
         let t_c0 = Instant::now();
         self.commit_batch_accepted(&slice_refs, &n_acc, true)?;
-        self.engine.stream.synchronize()?;
-        self.meta_stage_pending = false;
         let commit_ms = t_c0.elapsed().as_secs_f64() * 1000.0;
 
         let mut emitted = Vec::with_capacity(c);

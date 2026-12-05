@@ -1,6 +1,6 @@
 # Qwen4-GENESIS — Phase 2 Kernel Design & Exit Gates (`sm_120a`, RTX 5090)
 
-**Status:** Architecture Specification (Phase 2 Core Blackwell sm_120a Kernels).
+**Status:** Locked Director Specification (synthesized from 5-Model Council + 4 World-Crown Research Tracks + Phase 1 Golden Oracle & Empirical `DFlash2` Probe).
 
 ---
 

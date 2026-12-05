@@ -125,7 +125,7 @@ impl Default for ServerConfig {
             qwen4_layout: "b".to_string(),
             qwen4_kv_dtype: "fp4".to_string(),
             qwen4_drafter: "dflash2".to_string(),
-            qwen4_hot_vocab: 98_304,
+            qwen4_hot_vocab: 32_768,
             qwen4_enable_vision: false,
             qwen4_radix_host_bytes: crate::qwen4_radix_cache::DEFAULT_QWEN4_RADIX_HOST_BYTES,
             admission_limit_override: None,

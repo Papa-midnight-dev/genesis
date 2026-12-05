@@ -1349,6 +1349,32 @@ fn ci_racecheck_qwen4_phase3_all_kernels() {
                     max_blocks as i32,
                 )
                 .unwrap();
+            // Wave 2 Step 5B: exercise K-tiled Stage-2 + Stage-3 merge (`n_blocks > 16384` -> 2 tiles!)
+            {
+                let tiled_blocks = 17_000usize;
+                let tiled_start = (tiled_blocks * 4 - t_len) as i32;
+                let d_kbq_t = ctx.alloc_from_slice(&vec![0x38u8; tiled_blocks * 128]).unwrap();
+                let d_kbs_t = ctx.alloc_from_slice(&vec![127u8; tiled_blocks * 4]).unwrap();
+                let d_scores_t = ctx.alloc_zeroed::<f32>(32 * 16_384 + 32 * 2 * 512 * 2).unwrap();
+                kernels
+                    .qsa_indexer_prefill_qmmaf_topk_rows(
+                        &stream,
+                        d_iq.device_ptr(),
+                        d_act_q.device_ptr(),
+                        d_act_s.device_ptr(),
+                        d_kbq_t.device_ptr(),
+                        d_kbs_t.device_ptr(),
+                        d_scores_t.device_ptr(),
+                        d_hist.device_ptr(),
+                        d_sel.device_ptr(),
+                        d_nsel.device_ptr(),
+                        tiled_start,
+                        t_len as i32,
+                        tiled_blocks as i32,
+                        32,
+                    )
+                    .unwrap();
+            }
             for &(mode, kd, ks, vd, vs) in &[
                 (QsaKvMode::Bf16, d_k_bf16.device_ptr(), 0, d_v_bf16.device_ptr(), 0),
                 (QsaKvMode::Fp8, d_k_fp8.device_ptr(), d_ks_fp8.device_ptr(), d_v_fp8.device_ptr(), d_vs_fp8.device_ptr()),

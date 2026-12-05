@@ -164,7 +164,7 @@ extern "C" __global__ void quantize_bf16_to_mxfp8_fast_kernel(
     uint8_t ue8m0 = 127;
     float inv_scale = 1.0f;
     if (amax > 0.0f) {
-        const float needed = amax * (1.0f / 448.0f);
+        const float needed = __fdiv_rn(amax, 448.0f);
         const uint32_t bits = __float_as_uint(needed);
         int exp_unbiased = static_cast<int>((bits >> 23) & 0xFF) - 127;
         if ((bits & 0x7FFFFFu) != 0) exp_unbiased += 1;
@@ -236,7 +236,7 @@ extern "C" __global__ void gated_attn_mul_quantize_mxfp8_kernel(
     uint8_t ue8m0 = 127;
     float inv_scale = 1.0f;
     if (amax > 0.0f) {
-        const float needed = amax * (1.0f / 448.0f);
+        const float needed = __fdiv_rn(amax, 448.0f);
         const uint32_t bits = __float_as_uint(needed);
         int exp_unbiased = static_cast<int>((bits >> 23) & 0xFF) - 127;
         if ((bits & 0x7FFFFFu) != 0) exp_unbiased += 1;

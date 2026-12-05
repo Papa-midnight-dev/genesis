@@ -28,7 +28,7 @@ use genesis_core::spec_decode::{
     derive_domain_seed, is_greedy_temp, LeviathanRowDesc, RNG_DOMAIN_DRAFT_PROPOSAL,
     RNG_DOMAIN_TARGET_VERIFY,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -53,6 +53,7 @@ pub struct Qwen4DFlash2Kernels {
     fn_swiglu_mxfp8_b8: CudaFunction,
     fn_gemv_bf16_b8: CudaFunction,
     fn_grouped_dyn_conv: CudaFunction,
+    fn_grouped_dyn_conv_resid_rmsnorm: CudaFunction,
     fn_ctx_kv_write: CudaFunction,
     fn_draft_qk_norm_rope: CudaFunction,
     fn_causal_swa_attn_splitk: CudaFunction,
@@ -77,6 +78,8 @@ impl Qwen4DFlash2Kernels {
             fn_swiglu_mxfp8_b8: module.function("q4df_swiglu_mxfp8_b8_kernel")?,
             fn_gemv_bf16_b8: module.function("q4df_gemv_bf16_b8_kernel")?,
             fn_grouped_dyn_conv: module.function("q4df_grouped_dyn_conv_kernel")?,
+            fn_grouped_dyn_conv_resid_rmsnorm: module
+                .function("q4df_grouped_dyn_conv_resid_rmsnorm_kernel")?,
             fn_ctx_kv_write: module.function("q4df_ctx_kv_write_kernel")?,
             fn_draft_qk_norm_rope: module.function("q4df_draft_qk_norm_rope_kernel")?,
             fn_causal_swa_attn_splitk: module.function("q4df_causal_swa_attn_splitk_kernel")?,
@@ -292,6 +295,42 @@ impl Qwen4DFlash2Kernels {
         ];
         self.fn_grouped_dyn_conv
             .launch_pdl((8, b as u32, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn grouped_dyn_conv_resid_rmsnorm(
+        &self,
+        stream: &CudaStream,
+        x_in: CUdeviceptr,
+        delta: CUdeviceptr,
+        base_k: CUdeviceptr,
+        resid: CUdeviceptr,
+        y_out: CUdeviceptr,
+        ln_w: CUdeviceptr,
+        norm_out: CUdeviceptr,
+        b: i32,
+        eps: f32,
+    ) -> CudaResult<()> {
+        let mut a0 = x_in;
+        let mut a1 = delta;
+        let mut a2 = base_k;
+        let mut a3 = resid;
+        let mut a4 = y_out;
+        let mut a5 = ln_w;
+        let mut a6 = norm_out;
+        let mut a7 = eps;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+        ];
+        self.fn_grouped_dyn_conv_resid_rmsnorm
+            .launch_pdl((b as u32, 1, 1), (256, 1, 1), 0, stream, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -787,24 +826,29 @@ impl Qwen4DFlash2Kernels {
 #[derive(Debug, Clone)]
 pub struct Qwen4DFlash2Config {
     pub dflash2_dir: PathBuf,
-    /// Hot-Vocab draft `lm_head` size (`32768`, `65536`, or `248320` for full vocab).
+    /// Hot-Vocab draft `lm_head` size (`32768`, `65536`, `98304`, or `248320` for full vocab).
+    /// Default `32768` (`32 MiB` NVFP4 = 100% L2-resident on RTX 5090 + 512-slot dynamic supplement!).
     /// Target `BlockVerify` ALWAYS verifies against the full `248,320` target vocab (`0.0000` TVD)!
     pub hot_vocab_size: usize,
     pub use_cuda_graph: bool,
     /// Cool draft temperature ratio `T_d / T` for sampled speculative decoding (default `0.60`).
     pub draft_temp_ratio: f32,
-    /// Pre-draw adaptive lookahead width `W in {4, 6, 8}` in sampled mode (default `false` for fixed W=8).
+    /// Pre-draw adaptive lookahead width `W in {4, 6, 8}` in greedy mode (default `true`).
     pub adaptive_width: bool,
+    /// Enable per-round adaptive Copy-Spec / prompt-lookup + DFlash 2 switching (`--drafter auto`,
+    /// exact `0.0000`-TVD in both greedy and sampled modes!).
+    pub auto_copy_spec: bool,
 }
 
 impl Qwen4DFlash2Config {
     pub fn default_for(dflash2_dir: impl Into<PathBuf>) -> Self {
         Self {
             dflash2_dir: dflash2_dir.into(),
-            hot_vocab_size: 98_304,
+            hot_vocab_size: 32_768,
             use_cuda_graph: true,
             draft_temp_ratio: 0.60,
             adaptive_width: true,
+            auto_copy_spec: false,
         }
     }
 }
@@ -898,6 +942,10 @@ pub struct Qwen4DFlash2Drafter {
     pub(crate) hot_lm_s: Option<DeviceBuffer<u8>>,
     pub(crate) hot_lm_s2: Option<DeviceBuffer<f32>>,
     hot_vocab_present: Vec<bool>,
+    hot_ids_vec: Vec<u32>,
+    dyn_cursor: usize,
+    copy_history: Vec<u32>,
+    copy_trigrams: HashMap<[u32; 3], usize>,
     pub(crate) target_lm_q_ptr: CUdeviceptr,
     pub(crate) target_lm_s_ptr: CUdeviceptr,
 
@@ -942,7 +990,8 @@ pub struct Qwen4DFlash2Drafter {
     // Pinned host staging
     pinned_anchor_emb: PinnedHostBuffer<u8>,  // [2048 * 2]
     pinned_df_meta: PinnedHostBuffer<i32>,    // [4]
-    pinned_append_start_pos: PinnedHostBuffer<i32>, // [1]
+    pinned_append_start_pos: PinnedHostBuffer<i32>, // [2] double-buffered for W=16 split appends
+    pinned_append_slot: usize,
     pinned_draft_tokens: PinnedHostBuffer<u32>, // [8]
     pinned_draft_descs: PinnedHostBuffer<LeviathanRowDesc>, // [8]
     pinned_cum_conf: PinnedHostBuffer<f32>,   // [7]
@@ -1114,8 +1163,16 @@ impl Qwen4DFlash2Drafter {
         };
         let max_tiles = hot_v.div_ceil(256);
 
+        let mut hot_vocab_present = vec![false; DF_VOCAB];
+        let mut hot_ids_vec = Vec::new();
         let (hot_id_map, hot_lm_q, hot_lm_s, hot_lm_s2) = if use_hot {
             let ids = build_hot_vocab_ids(hot_v, &[]);
+            for &id in &ids {
+                if (id as usize) < DF_VOCAB {
+                    hot_vocab_present[id as usize] = true;
+                }
+            }
+            hot_ids_vec = ids.clone();
             let d_ids = ctx.alloc_from_slice(&ids)?;
             let d_q = ctx.alloc_zeroed::<u8>(hot_v * (DF_H / 2))?;
             let d_s = ctx.alloc_zeroed::<u8>(hot_v * (DF_H / 16))?;
@@ -1168,18 +1225,6 @@ impl Qwen4DFlash2Drafter {
             DF_VOCAB,
         );
 
-        let mut hot_vocab_present = vec![false; DF_VOCAB];
-        if let Some(ref d_ids) = hot_id_map {
-            let mut host_ids = vec![0u32; hot_v];
-            if d_ids.copy_to_host_prefix(&mut host_ids).is_ok() {
-                for &id in &host_ids {
-                    if (id as usize) < DF_VOCAB {
-                        hot_vocab_present[id as usize] = true;
-                    }
-                }
-            }
-        }
-
         Ok(Self {
             kernels,
             config,
@@ -1197,6 +1242,10 @@ impl Qwen4DFlash2Drafter {
             hot_lm_s,
             hot_lm_s2,
             hot_vocab_present,
+            hot_ids_vec,
+            dyn_cursor: 0,
+            copy_history: Vec::new(),
+            copy_trigrams: HashMap::new(),
             target_lm_q_ptr,
             target_lm_s_ptr,
             kv_rings,
@@ -1233,7 +1282,8 @@ impl Qwen4DFlash2Drafter {
             d_cum_conf: ctx.alloc_zeroed::<f32>(7)?,
             pinned_anchor_emb: ctx.alloc_pinned_host_zeroed::<u8>(DF_H * 2)?,
             pinned_df_meta: ctx.alloc_pinned_host_zeroed::<i32>(4)?,
-            pinned_append_start_pos: ctx.alloc_pinned_host_zeroed::<i32>(1)?,
+            pinned_append_start_pos: ctx.alloc_pinned_host_zeroed::<i32>(2)?,
+            pinned_append_slot: 0,
             pinned_draft_tokens: ctx.alloc_pinned_host_zeroed::<u32>(DF_B)?,
             pinned_draft_descs: ctx.alloc_pinned_host_zeroed::<LeviathanRowDesc>(DF_B)?,
             pinned_cum_conf: ctx.alloc_pinned_host_zeroed::<f32>(7)?,
@@ -1349,6 +1399,8 @@ impl Qwen4DFlash2Drafter {
                     self.hot_vocab_present[id as usize] = true;
                 }
             }
+            self.hot_ids_vec = ids.clone();
+            self.dyn_cursor = 0;
             d_ids.copy_from_host(&ids)?;
             unsafe {
                 self.kernels.gather_hot_mxfp8_to_nvfp4(
@@ -1364,6 +1416,137 @@ impl Qwen4DFlash2Drafter {
             }
         }
         Ok(())
+    }
+
+    /// Incrementally patch newly generated out-of-vocab tokens into the 512-slot rolling cold tail
+    /// `[hot_v - 512 .. hot_v)` in `< 10 us` on GPU so rare identifiers stay draftable at 32K L2 speed!
+    pub fn patch_hot_vocab_tokens(&mut self, stream: &CudaStream, new_tokens: &[u32]) -> Result<()> {
+        if self.hot_v <= 512 {
+            return Ok(());
+        }
+        let (Some(ref mut d_ids), Some(ref d_q), Some(ref d_s), Some(ref d_s2)) = (
+            &mut self.hot_id_map,
+            &self.hot_lm_q,
+            &self.hot_lm_s,
+            &self.hot_lm_s2,
+        ) else {
+            return Ok(());
+        };
+        let mut oov = Vec::new();
+        for &tok in new_tokens {
+            let ti = tok as usize;
+            if ti < DF_VOCAB && !self.hot_vocab_present[ti] && !oov.contains(&tok) {
+                oov.push(tok);
+            }
+        }
+        if oov.is_empty() {
+            return Ok(());
+        }
+        const DYN_TAIL: usize = 512;
+        let tail_base = self.hot_v - DYN_TAIL;
+        let mut idx = 0usize;
+        while idx < oov.len() {
+            let slot_in_tail = self.dyn_cursor % DYN_TAIL;
+            let chunk = (oov.len() - idx).min(DYN_TAIL - slot_in_tail);
+            let slot = tail_base + slot_in_tail;
+            // Perform device ID upload & NVFP4 row gather BEFORE publishing host membership!
+            // If gather fails after ID upload, restore old IDs on device so IDs & weights never disagree.
+            d_ids.copy_from_host_at(slot, &oov[idx..idx + chunk])?;
+            let gather_res = unsafe {
+                self.kernels.gather_hot_mxfp8_to_nvfp4(
+                    stream,
+                    self.target_lm_q_ptr,
+                    self.target_lm_s_ptr,
+                    d_ids.device_ptr() + (slot * 4) as u64,
+                    d_q.device_ptr() + (slot * (DF_H / 2)) as u64,
+                    d_s.device_ptr() + (slot * (DF_H / 16)) as u64,
+                    d_s2.device_ptr() + (slot * 4) as u64,
+                    chunk as i32,
+                )
+            };
+            if let Err(e) = gather_res {
+                let _ = d_ids.copy_from_host_at(slot, &self.hot_ids_vec[slot..slot + chunk]);
+                return Err(e.into());
+            }
+            for k in 0..chunk {
+                let old_id = self.hot_ids_vec[slot + k] as usize;
+                if old_id < DF_VOCAB {
+                    self.hot_vocab_present[old_id] = false;
+                }
+                let new_id = oov[idx + k];
+                self.hot_ids_vec[slot + k] = new_id;
+                self.hot_vocab_present[new_id as usize] = true;
+            }
+            self.dyn_cursor = (self.dyn_cursor + chunk) % DYN_TAIL;
+            idx += chunk;
+        }
+        Ok(())
+    }
+
+    fn seed_copy_history(&mut self, prompt: &[u32]) {
+        self.copy_history.clear();
+        self.copy_trigrams.clear();
+        let take_start = prompt.len().saturating_sub(16_384);
+        let slice = &prompt[take_start..];
+        self.copy_history.reserve(slice.len() + 2048);
+        for &tok in slice {
+            self.push_copy_token(tok);
+        }
+    }
+
+    #[inline]
+    fn push_copy_token(&mut self, tok: u32) {
+        self.copy_history.push(tok);
+        let n = self.copy_history.len();
+        // Delay trigram indexing by 4 tokens so every indexed entry has >= 4 continuation tokens
+        // ahead AND never overwrites an earlier occurrence with the current anchor at `n`!
+        if n >= 7 {
+            let pos = n - 4;
+            let key = [
+                self.copy_history[pos - 3],
+                self.copy_history[pos - 2],
+                self.copy_history[pos - 1],
+            ];
+            self.copy_trigrams.insert(key, pos);
+        }
+    }
+
+    /// Lookup a prompt/history suffix match for `--drafter auto` Copy-Spec.
+    /// Returns `Some((cand_slice_len, is_4gram))` filled into `out[1..w]`.
+    fn lookup_copy_spec(&self, cur_tok: u32, max_w: usize, out: &mut [u32; 16]) -> Option<(usize, bool)> {
+        let n = self.copy_history.len();
+        if n < 4 || max_w < 5 {
+            return None;
+        }
+        // `copy_history` already ends with `cur_tok` (`n - 1`)
+        let key = [
+            self.copy_history[n - 3],
+            self.copy_history[n - 2],
+            cur_tok,
+        ];
+        let &pos = self.copy_trigrams.get(&key)?;
+        // Must be strictly earlier (not self!) with >= 4 continuation tokens ahead
+        if pos >= n || pos + 4 > n {
+            return None;
+        }
+        let is_4gram = pos >= 4 && self.copy_history[n - 4] == self.copy_history[pos - 4];
+        let avail = (n - pos).min(max_w - 1);
+        if avail < 4 {
+            return None;
+        }
+        let w = if is_4gram && avail >= 11 && max_w >= 16 {
+            16.min(avail + 1)
+        } else {
+            8.min(avail + 1)
+        };
+        if w < 5 {
+            return None;
+        }
+        out[0] = cur_tok;
+        for j in 0..(w - 1) {
+            out[j + 1] = self.copy_history[pos + j];
+        }
+        Some((w, is_4gram))
     }
 
     unsafe fn emit_append_chunk(
@@ -1484,10 +1667,14 @@ impl Qwen4DFlash2Drafter {
             })?;
             self.append_graphs[slot] = Some((d_taps_ptr, g));
         }
-        self.pinned_append_start_pos.as_mut_slice()[0] = start_pos as i32;
+        let p_slot = self.pinned_append_slot;
+        self.pinned_append_slot ^= 1;
+        self.pinned_append_start_pos.as_mut_slice()[p_slot] = start_pos as i32;
         unsafe {
-            self.d_append_start_pos
-                .copy_from_host_async(stream, self.pinned_append_start_pos.as_slice())?;
+            self.d_append_start_pos.copy_from_host_async(
+                stream,
+                &self.pinned_append_start_pos.as_slice()[p_slot..p_slot + 1],
+            )?;
         }
         self.append_graphs[slot].as_ref().unwrap().1.launch(stream)?;
         self.ctx_len = start_pos + n_new;
@@ -1501,6 +1688,16 @@ impl Qwen4DFlash2Drafter {
         let b_i32 = DF_B as i32;
         let meta_ptr = self.d_df_meta.device_ptr();
 
+        // Layer 0 input_layernorm from d_draft_emb (layers 1..4 & final_norm are fused into previous conv+resid!)
+        self.kernels.rmsnorm_plain(
+            stream,
+            self.d_draft_emb.device_ptr(),
+            self.layers[0].in_ln.device_ptr(),
+            self.d_h_norm.device_ptr(),
+            b_i32,
+            DF_EPS,
+        )?;
+
         // Layer 0 reads from d_draft_emb (which stays intact across rounds because slots 1..7 hold mask_emb!)
         for l in 0..DF_LAYERS {
             let ly = &self.layers[l];
@@ -1511,15 +1708,7 @@ impl Qwen4DFlash2Drafter {
                 self.d_h.device_ptr()
             };
 
-            // 1. Plain input_layernorm -> attention_conv phase 0
-            self.kernels.rmsnorm_plain(
-                stream,
-                h_in,
-                ly.in_ln.device_ptr(),
-                self.d_h_norm.device_ptr(),
-                b_i32,
-                DF_EPS,
-            )?;
+            // 1. attention_conv phase 0 (d_h_norm already prepared by previous fused conv+resid+rmsnorm!)
             self.kernels.gemv_bf16_b8(
                 stream,
                 self.d_h_norm.device_ptr(),
@@ -1594,22 +1783,13 @@ impl Qwen4DFlash2Drafter {
                 DF_H as i32,
                 DF_H as i32,
             )?;
-            // attention_conv phase 1 + residual -> d_h!
-            self.kernels.grouped_dyn_conv(
+            // 3. Fused attention_conv phase 1 + residual -> d_h + post_attention_layernorm -> d_h_norm!
+            self.kernels.grouped_dyn_conv_resid_rmsnorm(
                 stream,
                 self.d_h_conv.device_ptr(),
                 self.d_conv_delta.device_ptr(),
                 ly.ac_base.device_ptr(),
                 h_in,
-                self.d_h.device_ptr(),
-                b_i32,
-                1,
-                true,
-            )?;
-
-            // 3. Plain post_attention_layernorm -> mlp_conv phase 0 -> fused NVFP4 SwiGLU -> down -> phase 1 + residual
-            self.kernels.rmsnorm_plain(
-                stream,
                 self.d_h.device_ptr(),
                 ly.post_ln.device_ptr(),
                 self.d_h_norm.device_ptr(),
@@ -1661,28 +1841,27 @@ impl Qwen4DFlash2Drafter {
                 DF_H as i32,
                 DF_I as i32,
             )?;
-            self.kernels.grouped_dyn_conv(
+            // Fused mlp_conv phase 1 + residual -> d_h + next input_layernorm (or final_norm -> d_h_final)!
+            let (next_ln, next_norm_out) = if l + 1 < DF_LAYERS {
+                (self.layers[l + 1].in_ln.device_ptr(), self.d_h_norm.device_ptr())
+            } else {
+                (self.final_norm.device_ptr(), self.d_h_final.device_ptr())
+            };
+            self.kernels.grouped_dyn_conv_resid_rmsnorm(
                 stream,
                 self.d_h_conv.device_ptr(),
                 self.d_conv_delta.device_ptr(),
                 ly.mc_base.device_ptr(),
                 self.d_h.device_ptr(),
                 self.d_h.device_ptr(),
+                next_ln,
+                next_norm_out,
                 b_i32,
-                1,
-                true,
+                DF_EPS,
             )?;
         }
 
-        // 4. Final plain RMSNorm -> Hot-Vocab Four-Over-Six NVFP4 (or Full 248K MXFP8) LM Head Top-16 on slots 1..7!
-        self.kernels.rmsnorm_plain(
-            stream,
-            self.d_h.device_ptr(),
-            self.final_norm.device_ptr(),
-            self.d_h_final.device_ptr(),
-            b_i32,
-            DF_EPS,
-        )?;
+        // 4. Hot-Vocab Four-Over-Six NVFP4 (or Full 248K MXFP8) LM Head Top-16 on slots 1..7!
         let h_final_slots = self.d_h_final.device_ptr() + (DF_H * 2) as u64;
         if let (Some(ref q), Some(ref s), Some(ref s2), Some(ref m)) = (
             &self.hot_lm_q,
@@ -1866,6 +2045,7 @@ impl Qwen4DFlash2Drafter {
         engine.reset_sequence()?;
         self.reset();
         self.update_hot_vocab_for_prompt(engine.stream(), prompt)?;
+        self.seed_copy_history(prompt);
 
         let prompt_len = prompt.len();
         let swa_floor = prompt_len.saturating_sub(DF_SWA);
@@ -1909,6 +2089,10 @@ impl Qwen4DFlash2Drafter {
         let mut out_tokens = Vec::with_capacity(max_new_tokens);
         out_tokens.push(first_tok);
         let mut cur_tok = first_tok;
+        if self.config.auto_copy_spec {
+            self.push_copy_token(first_tok);
+        }
+        self.patch_hot_vocab_tokens(engine.stream(), &[first_tok])?;
 
         let t_wall = Instant::now();
         let mut verify_ms = 0.0f64;
@@ -1916,6 +2100,7 @@ impl Qwen4DFlash2Drafter {
         let mut commit_ms = 0.0f64;
         let mut rounds = 0usize;
         let mut total_accepted_in_rounds = 0usize;
+        let mut copy_cooldown = 0usize;
 
         const EOS_ID: u32 = 248_044;
         const IM_END_ID: u32 = 248_046;
@@ -1926,58 +2111,109 @@ impl Qwen4DFlash2Drafter {
             }
             let remaining = max_new_tokens - out_tokens.len();
             let ctx_pos = engine.cur_pos();
-
-            // 1. Draft B=8 block (`[cur_tok, d1..d7]`) with independent domain-separated RNG (QA-2 D8).
-            // Keep `draft_base_seed` constant per sequence so `graph_sampled` never recaptures,
-            // while `step_id = rounds` (device-side in `d_df_meta[3]`) advances cleanly with zero cancellation!
-            let td0 = Instant::now();
-            let draft_base_seed =
-                derive_domain_seed(base_seed, RNG_DOMAIN_DRAFT_PROPOSAL, 0);
-            let (draft_toks, mut descs, cum_conf) = self.draft_block(
-                engine,
-                cur_tok,
-                ctx_pos,
-                ctx_pos,
-                draft_temp,
-                draft_base_seed,
-                rounds,
-            )?;
-            draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
-
-            // QA-2 (D7): Restrict post-draw `cum_conf` adaptive width strictly to GREEDY (T=0)!
-            // For sampled (T>0), ALWAYS use fixed pre-draw width W=8 so width NEVER depends on the
-            // already-sampled proposals of the current block (exact 0.0000 TVD mathematically!).
-            let mut w = DF_B;
-            if !sampled && self.config.adaptive_width {
-                if cum_conf[3] < 0.12 {
-                    w = 4;
-                } else if cum_conf[5] < 0.06 {
-                    w = 6;
-                }
-                descs[w - 1] = LeviathanRowDesc::leaf();
-            }
-            // Clamp W if near max_seq_len
             let max_rem_seq = engine.config().max_seq_len.saturating_sub(ctx_pos);
-            if max_rem_seq < 2 {
+            if max_rem_seq == 0 {
                 break;
             }
-            if w > max_rem_seq {
-                w = max_rem_seq;
-                descs[w - 1] = LeviathanRowDesc::leaf();
+            if max_rem_seq == 1 {
+                // Final available context position: emit one exact W=1 token before stopping.
+                let next_tok = if sampled {
+                    let c = scfg.unwrap();
+                    let s = derive_domain_seed(base_seed, RNG_DOMAIN_TARGET_VERIFY, rounds as u64);
+                    engine.decode_step_sampled(cur_tok, c.temperature, c.top_p, s)?
+                } else {
+                    engine.decode_step_greedy(cur_tok)?
+                };
+                let taps_ptr = engine.dflash_taps_ptr();
+                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, 1)?;
+                out_tokens.push(next_tok);
+                if self.config.auto_copy_spec {
+                    self.push_copy_token(next_tok);
+                }
+                self.patch_hot_vocab_tokens(engine.stream(), &[next_tok])?;
+                rounds += 1;
+                total_accepted_in_rounds += 1;
+                break;
             }
 
-            // 2. Target Verify (graphed PDL W=4/6/8!)
+            // 1. Auto Copy-Spec (zero-GPU-cost prompt/history lookup) OR DFlash 2 Draft B=8!
+            let mut cand_toks = [0u32; 16];
+            let mut cand_descs = [LeviathanRowDesc::leaf(); 16];
+            let mut used_copy_spec = false;
+            let w: usize;
+
+            let td0 = Instant::now();
+            let max_copy_w = if sampled { DF_B } else { 16 }.min(max_rem_seq);
+            let copy_hit = if self.config.auto_copy_spec && copy_cooldown == 0 {
+                self.lookup_copy_spec(cur_tok, max_copy_w, &mut cand_toks)
+            } else {
+                None
+            };
+
+            if let Some((cw, _is4)) = copy_hit {
+                used_copy_spec = true;
+                w = cw;
+                if sampled {
+                    // Mathematically exact 0.0000-TVD one-hot Leviathan proposal (`q(tok) = 1.0`)!
+                    for j in 0..(w - 1) {
+                        let c = cand_toks[j + 1];
+                        let mut d = LeviathanRowDesc::leaf();
+                        d.num_children = 1;
+                        d.n_q = 1;
+                        d.child_tok[0] = c;
+                        d.child_q[0] = 1.0;
+                        d.q_ids[0] = c;
+                        d.q_probs[0] = 1.0;
+                        cand_descs[j] = d;
+                    }
+                    cand_descs[w - 1] = LeviathanRowDesc::leaf();
+                }
+            } else {
+                if copy_cooldown > 0 {
+                    copy_cooldown -= 1;
+                }
+                let draft_base_seed =
+                    derive_domain_seed(base_seed, RNG_DOMAIN_DRAFT_PROPOSAL, 0);
+                let (draft_toks, descs, cum_conf) = self.draft_block(
+                    engine,
+                    cur_tok,
+                    ctx_pos,
+                    ctx_pos,
+                    draft_temp,
+                    draft_base_seed,
+                    rounds,
+                )?;
+                cand_toks[..DF_B].copy_from_slice(&draft_toks);
+                cand_descs[..DF_B].copy_from_slice(&descs);
+                let mut dw = DF_B;
+                if !sampled && self.config.adaptive_width {
+                    if cum_conf[3] < 0.12 {
+                        dw = 4;
+                    } else if cum_conf[5] < 0.06 {
+                        dw = 6;
+                    }
+                    cand_descs[dw - 1] = LeviathanRowDesc::leaf();
+                }
+                if dw > max_rem_seq {
+                    dw = max_rem_seq;
+                    cand_descs[dw - 1] = LeviathanRowDesc::leaf();
+                }
+                w = dw;
+            }
+            draft_ms += td0.elapsed().as_secs_f64() * 1000.0;
+
+            // 2. Target Verify (graphed PDL W=4/6/8/16!)
             let tv0 = Instant::now();
             let (n_acc, next_tok) = if sampled {
                 let mut vcfg = scfg.unwrap();
                 vcfg.seed = derive_domain_seed(base_seed, RNG_DOMAIN_TARGET_VERIFY, rounds as u64);
-                engine.verify_tokens_block_verify(&draft_toks[..w], &descs[..w], vcfg)?
+                engine.verify_tokens_block_verify(&cand_toks[..w], &cand_descs[..w], vcfg)?
             } else {
-                let target_argmax = engine.verify_tokens_greedy(&draft_toks[..w])?;
-                let mut acc = 1usize; // anchor draft_toks[0] is always accepted!
+                let target_argmax = engine.verify_tokens_greedy(&cand_toks[..w])?;
+                let mut acc = 1usize;
                 let mut nxt = target_argmax[0];
                 for j in 0..(w - 1) {
-                    if target_argmax[j] == draft_toks[j + 1] {
+                    if target_argmax[j] == cand_toks[j + 1] {
                         acc += 1;
                         nxt = target_argmax[j + 1];
                     } else {
@@ -1988,22 +2224,42 @@ impl Qwen4DFlash2Drafter {
                 (acc, nxt)
             };
             verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
+            if used_copy_spec && n_acc < 3 {
+                copy_cooldown = 2;
+            }
 
             // 3. Lazy Commit on Target + Graphed Append Accepted Context Taps on DFlash2!
             let tc0 = Instant::now();
             let taps_ptr = engine.dflash_taps_ptr();
-            self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, n_acc)?;
+            if n_acc <= DF_B {
+                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, n_acc)?;
+            } else {
+                // Split W=16 acceptance (`n_acc in 9..=16`) into two graphed chunks so DFlash2 KV stays exact!
+                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, DF_B)?;
+                let taps_ptr2 = taps_ptr + (DF_B * 10_240 * 2) as u64;
+                self.append_context_taps_graphed(
+                    engine.ctx(),
+                    engine.stream(),
+                    taps_ptr2,
+                    ctx_pos + DF_B,
+                    n_acc - DF_B,
+                )?;
+            }
             engine.commit_verify_accepted(n_acc)?;
             commit_ms += tc0.elapsed().as_secs_f64() * 1000.0;
 
             rounds += 1;
             total_accepted_in_rounds += n_acc;
 
-            // Emit accepted draft tokens (`draft_toks[1..n_acc]`) + bonus/corrected `next_tok`!
+            // Emit accepted draft tokens (`cand_toks[1..n_acc]`) + bonus/corrected `next_tok`!
             let mut stopped = false;
-            for &dt in &draft_toks[1..n_acc] {
+            let mut emitted_round = [0u32; 17];
+            let mut n_emit = 0usize;
+            for &dt in &cand_toks[1..n_acc] {
                 if out_tokens.len() < max_new_tokens {
                     out_tokens.push(dt);
+                    emitted_round[n_emit] = dt;
+                    n_emit += 1;
                     if stop_eos && (dt == EOS_ID || dt == IM_END_ID) {
                         stopped = true;
                         break;
@@ -2012,7 +2268,15 @@ impl Qwen4DFlash2Drafter {
             }
             if !stopped && out_tokens.len() < max_new_tokens {
                 out_tokens.push(next_tok);
+                emitted_round[n_emit] = next_tok;
+                n_emit += 1;
             }
+            if self.config.auto_copy_spec {
+                for &t in &emitted_round[..n_emit] {
+                    self.push_copy_token(t);
+                }
+            }
+            self.patch_hot_vocab_tokens(engine.stream(), &emitted_round[..n_emit])?;
             cur_tok = next_tok;
             if stopped || remaining <= n_acc {
                 if out_tokens.len() >= max_new_tokens || stopped {
@@ -2047,13 +2311,15 @@ impl Qwen4DFlash2Drafter {
 }
 
 /// Build the `V_hot` Hot-Vocab token ID table:
-///   `[all 276 Qwen4 control tokens] ∪ [unique prompt tokens] ∪ [most-frequent BPE ranks 0..]`
-/// Always deterministic and strictly deduplicated (`hot_ids.len() == v_hot`).
+///   `[protected prefix: 276 Qwen4 control tokens ∪ prompt tokens ∪ frequent BPE ranks]`
+///   followed by `[replaceable 512-slot rolling tail (strictly non-control tokens)]`.
+/// Always deterministic and strictly deduplicated (`hot_ids.len() == v_hot`), ensuring the
+/// 512-slot rolling OOV supplement can NEVER evict EOS/IM_END or any control token!
 fn build_hot_vocab_ids(v_hot: usize, prompt_tokens: &[u32]) -> Vec<u32> {
     let mut seen = HashSet::with_capacity(v_hot * 2);
     let mut ids = Vec::with_capacity(v_hot);
 
-    // 1. All 276 Qwen4 control tokens (248044..248320)
+    // 1. All 276 Qwen4 control tokens (248044..248320) — permanently protected in prefix!
     for t in DF_CTRL_START..(DF_VOCAB as u32) {
         if ids.len() < v_hot && seen.insert(t) {
             ids.push(t);
@@ -2074,7 +2340,15 @@ fn build_hot_vocab_ids(v_hot: usize, prompt_tokens: &[u32]) -> Vec<u32> {
             ids.push(t);
         }
     }
-    ids.sort_unstable();
+    // Partition into protected prefix [0..v_hot-512) (all control tokens + top hot tokens)
+    // and replaceable tail [v_hot-512..v_hot) (strictly non-control high-rank BPE tokens).
+    if v_hot > 512 {
+        let split = v_hot - 512;
+        ids[..split].sort_unstable();
+        ids[split..].sort_unstable();
+    } else {
+        ids.sort_unstable();
+    }
     ids
 }
 

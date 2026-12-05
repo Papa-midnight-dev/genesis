@@ -1076,19 +1076,29 @@ impl<T: DevicePod> DeviceBuffer<T> {
     }
 
     pub fn copy_from_host_prefix(&mut self, src: &[T]) -> CudaResult<()> {
-        if src.len() > self.len {
+        self.copy_from_host_at(0, src)
+    }
+
+    pub fn copy_from_host_at(&mut self, elem_offset: usize, src: &[T]) -> CudaResult<()> {
+        if elem_offset.saturating_add(src.len()) > self.len {
             return Err(CudaError::InvalidArgument(format!(
-                "copy_from_host_prefix overflow: src={} > dst={}",
+                "copy_from_host_at overflow: offset={} + src={} > dst={}",
+                elem_offset,
                 src.len(),
                 self.len
             )));
         }
         let bytes = src.len() * mem::size_of::<T>();
         if bytes > 0 {
+            let byte_off = (elem_offset * mem::size_of::<T>()) as u64;
             unsafe {
                 self.api.check(
                     "cuMemcpyHtoD_v2",
-                    (self.api.cuMemcpyHtoD_v2)(self.ptr, src.as_ptr() as *const c_void, bytes),
+                    (self.api.cuMemcpyHtoD_v2)(
+                        self.ptr + byte_off,
+                        src.as_ptr() as *const c_void,
+                        bytes,
+                    ),
                 )?;
                 // `cuMemcpyHtoD_v2` for <=64 KiB pageable transfers stages asynchronously on Stream 0;
                 // sync Stream 0 so `CU_STREAM_NON_BLOCKING` streams never race against the DMA!

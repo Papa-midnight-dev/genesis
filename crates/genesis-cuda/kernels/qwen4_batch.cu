@@ -1739,7 +1739,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
     // Pass 1: exact max_l + argmax (finite values only, lowest-ID tie-break!)
     float best_v = -INFINITY;
     uint32_t best_i = static_cast<uint32_t>(vocab);
-    const int vec8 = vocab & ~7;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(row_p) & 15u) == 0u);
+    const int vec8 = aligned16 ? (vocab & ~7) : 0;
     for (int v = tid * 8; v < vec8; v += 256 * 8) {
         const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
@@ -1782,68 +1783,100 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
     const double top_p_d = fmin(fmax(static_cast<double>(top_p), 1e-7), 1.0);
     const bool do_top_p = (!greedy_eff && top_p_d < 1.0 - 1e-6);
 
-    // Pass 2: Exact FP64 softmax Z_sum over ALL finite logits (ZERO cut24 truncation!) +
-    //         512-bin SMEM histogram bracket when top_p < 1.0!
-    __shared__ float s_hist[512];
+    // Exact FP64 exp helper: identical FP64 exponential across Stage 1, fallback, and Stage 2
+    // for every finite retained logit (guarantees TVD < 1e-12 even on tail-heavy distributions).
+    auto exp_d_exact = [&](float x) -> double {
+        return exp((static_cast<double>(x) - max_l_d) * inv_t_d);
+    };
+
+    auto bf16_bits_to_ord = [&](uint16_t raw_b) -> uint16_t {
+        if (raw_b == 0x8000u) raw_b = 0x0000u; // unify -0.0 and +0.0
+        return (raw_b & 0x8000u) ? static_cast<uint16_t>(~raw_b) : static_cast<uint16_t>(raw_b ^ 0x8000u);
+    };
+    auto ord_to_f32 = [&](uint16_t ord) -> float {
+        const uint16_t raw_b = (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
+        const __nv_bfloat16 bf = __ushort_as_bfloat16(raw_b);
+        return __bfloat162float(bf);
+    };
+    auto is_finite_bf16 = [&](uint16_t raw_b) -> bool {
+        return (raw_b & 0x7F80u) != 0x7F80u;
+    };
+
+    // Pass 2 (Wave 1A-1 Ultra-Fast Exact BF16-Ordinal Pass):
+    // Count exact occurrences of the top 2,048 distinct BF16 ordinals below max_l in SMEM
+    // (`8 KiB` -> ZERO `exp(double)` in the 248,320 loop for all top-2048 ordinals!).
+    // Then evaluate `exp(double)` AT MOST ONCE per non-empty ordinal (<= 8 calls/thread!)
+    // to compute BOTH exact FP64 Z_sum AND exact top_p nucleus (`l_cut`, `m_gt`, `need_k`)
+    // in ZERO extra HBM passes! Falls back to exact bisection only if nucleus extends past 2,048 ordinals.
+    __shared__ uint32_t s_ord_cnt[2048]; // 8 KiB
     __shared__ float s_lo_init;
     __shared__ float s_hi_init;
-    if (do_top_p) {
-        s_hist[tid] = 0.0f;
-        s_hist[tid + 256] = 0.0f;
+    __shared__ uint32_t s_exact_ok;
+    __shared__ uint32_t s_need_k;
+    __shared__ uint32_t s_lcut_cnt;
+    __shared__ double s_m_gt;
+
+    const uint16_t max_raw_b = __bfloat16_as_ushort(__float2bfloat16_rn(max_l));
+    const uint32_t max_ord_u = is_finite_bf16(max_raw_b) ? static_cast<uint32_t>(bf16_bits_to_ord(max_raw_b)) : 0u;
+    if (!greedy_eff) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) s_ord_cnt[tid + i * 256] = 0u;
+        if (tid == 0) s_exact_ok = 0u;
     }
     __syncthreads();
 
-    double z_loc = 0.0;
+    double z_tail_loc = 0.0;
     if (!greedy_eff) {
-        const float cut15 = max_l - 15.0f * temperature;
-        const float inv_bin_w = 32.0f / temperature;
-        int last_b = -1;
-        float last_h = 0.0f;
-        auto push_hist = [&](int b, float ef) {
-            if (b == last_b) {
-                last_h += ef;
-            } else {
-                if (last_b >= 0) atomicAdd(&s_hist[last_b], last_h);
-                last_b = b;
-                last_h = ef;
+        const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(row_p);
+        int last_d = -1;
+        uint32_t last_c = 0u;
+        auto push_ord = [&](uint16_t r_b) {
+            if (!is_finite_bf16(r_b)) return;
+            const uint32_t o = static_cast<uint32_t>(bf16_bits_to_ord(r_b));
+            if (o <= max_ord_u) {
+                const uint32_t dist = max_ord_u - o;
+                if (dist < 2048u) {
+                    const int di = static_cast<int>(dist);
+                    if (di == last_d) {
+                        last_c += 1u;
+                    } else {
+                        if (last_d >= 0) atomicAdd(&s_ord_cnt[last_d], last_c);
+                        last_d = di;
+                        last_c = 1u;
+                    }
+                    return;
+                }
             }
+            const float xf = __bfloat162float(__ushort_as_bfloat16(r_b));
+            z_tail_loc += exp_d_exact(xf);
         };
         for (int v = tid * 8; v < vec8; v += 256 * 8) {
-            const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
-            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            const uint4 raw = *reinterpret_cast<const uint4*>(row_u16 + v);
+            const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float2 f = __bfloat1622float2(b2[i]);
-                if (isfinite(f.x)) {
-                    const double ed = exp((static_cast<double>(f.x) - max_l_d) * inv_t_d);
-                    z_loc += ed;
-                    if (do_top_p && f.x > cut15) {
-                        const int b = min(511, max(0, static_cast<int>((max_l - f.x) * inv_bin_w)));
-                        push_hist(b, static_cast<float>(ed));
-                    }
-                }
-                if (isfinite(f.y)) {
-                    const double ed = exp((static_cast<double>(f.y) - max_l_d) * inv_t_d);
-                    z_loc += ed;
-                    if (do_top_p && f.y > cut15) {
-                        const int b = min(511, max(0, static_cast<int>((max_l - f.y) * inv_bin_w)));
-                        push_hist(b, static_cast<float>(ed));
-                    }
-                }
+                push_ord(static_cast<uint16_t>(w[i] & 0xFFFFu));
+                push_ord(static_cast<uint16_t>(w[i] >> 16));
             }
         }
         for (int v = vec8 + tid; v < vocab; v += 256) {
-            const float x = __bfloat162float(row_p[v]);
-            if (isfinite(x)) {
-                const double ed = exp((static_cast<double>(x) - max_l_d) * inv_t_d);
-                z_loc += ed;
-                if (do_top_p && x > cut15) {
-                    const int b = min(511, max(0, static_cast<int>((max_l - x) * inv_bin_w)));
-                    push_hist(b, static_cast<float>(ed));
-                }
+            push_ord(row_u16[v]);
+        }
+        if (last_d >= 0) atomicAdd(&s_ord_cnt[last_d], last_c);
+        __syncthreads();
+
+        // Parallel exact FP64 exp(double) evaluation across the 2,048 distinct BF16 ordinals (<= 8/thread!)
+        double z_top_loc = 0.0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t dist = static_cast<uint32_t>(tid + i * 256);
+            const uint32_t cnt = s_ord_cnt[dist];
+            if (cnt > 0u && dist <= max_ord_u) {
+                const float lv = ord_to_f32(static_cast<uint16_t>(max_ord_u - dist));
+                z_top_loc += static_cast<double>(cnt) * exp((static_cast<double>(lv) - max_l_d) * inv_t_d);
             }
         }
-        if (last_b >= 0) atomicAdd(&s_hist[last_b], last_h);
+        double z_loc = z_top_loc + z_tail_loc;
         z_loc = b_warp_sum_f64(z_loc);
         if (lane == 0) s_wd[warp] = z_loc;
         __syncthreads();
@@ -1854,17 +1887,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
             if (do_top_p) {
                 const double target_z = top_p_d * s_z;
                 double acc = 0.0;
-                int b_star = 511;
-                for (int b = 0; b < 512; ++b) {
-                    acc += static_cast<double>(s_hist[b]);
-                    if (acc >= target_z) { b_star = b; break; }
+                for (uint32_t dist = 0u; dist < 2048u; ++dist) {
+                    const uint32_t cnt = s_ord_cnt[dist];
+                    if (cnt == 0u || dist > max_ord_u) continue;
+                    const float lv = ord_to_f32(static_cast<uint16_t>(max_ord_u - dist));
+                    const double ev = exp((static_cast<double>(lv) - max_l_d) * inv_t_d);
+                    const double add = static_cast<double>(cnt) * ev;
+                    if (acc + add >= target_z) {
+                        s_lo_init = lv;
+                        s_m_gt = acc;
+                        s_lcut_cnt = cnt;
+                        const double need_mass = target_z - acc;
+                        uint32_t nk = (ev > 0.0) ? static_cast<uint32_t>(ceil(need_mass / ev)) : 1u;
+                        if (nk < 1u) nk = 1u;
+                        if (nk > cnt) nk = cnt;
+                        s_need_k = nk;
+                        s_exact_ok = 1u;
+                        break;
+                    }
+                    acc += add;
                 }
-                if (b_star < 480) {
-                    const float bw = 0.03125f * temperature;
-                    s_lo_init = max_l - static_cast<float>(b_star + 2) * bw;
-                    s_hi_init = max_l - static_cast<float>(max(0, b_star - 1)) * bw;
-                } else {
-                    s_lo_init = max_l - 64.0f * temperature;
+                if (s_exact_ok == 0u) {
+                    s_lo_init = -INFINITY;
                     s_hi_init = max_l;
                 }
             }
@@ -1881,105 +1925,124 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
     double nuc_sum = s_z;
     if (do_top_p) {
         const double target_z = top_p_d * s_z;
-        float lo = s_lo_init;
-        float hi = s_hi_init;
-        // 24 iterations resolves EVERY BF16/FP32 logit exactly!
-        for (int it = 0; it < 24; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            if (mid == lo || mid == hi) break;
-            double m_loc = 0.0;
+        const bool fast_resolved = (s_exact_ok != 0u);
+        double m_gt = 0.0;
+        uint32_t need_k = 0u;
+        uint32_t lcut_cnt = 0u;
+        if (fast_resolved) {
+            l_cut = s_lo_init;
+            m_gt = s_m_gt;
+            need_k = s_need_k;
+            lcut_cnt = s_lcut_cnt;
+        }
+
+        // Exact discrete 16-bit BF16 ordinal bisection for adversarial rows where nucleus lies
+        // > 2,048 BF16 ordinals below max_l. Guarantees the exact greatest BF16 ordinal whose
+        // inclusive mass reaches target_z (no float-interval midpoint gap!).
+        if (!fast_resolved) {
+            const uint16_t* row_u16 = reinterpret_cast<const uint16_t*>(row_p);
+            uint32_t lo_o = 0x0080u; // smallest finite BF16 (-max_finite)
+            uint32_t hi_o = (max_ord_u >= lo_o) ? max_ord_u : lo_o;
+            for (int it = 0; it < 16 && lo_o < hi_o; ++it) {
+                const uint32_t mid_o = lo_o + ((hi_o - lo_o + 1u) >> 1);
+                double m_loc = 0.0;
+                for (int v = tid * 8; v < vec8; v += 256 * 8) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(row_u16 + v);
+                    const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint16_t b0 = static_cast<uint16_t>(w[i] & 0xFFFFu);
+                        const uint16_t b1 = static_cast<uint16_t>(w[i] >> 16);
+                        if (is_finite_bf16(b0) && static_cast<uint32_t>(bf16_bits_to_ord(b0)) >= mid_o) {
+                            m_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b0)));
+                        }
+                        if (is_finite_bf16(b1) && static_cast<uint32_t>(bf16_bits_to_ord(b1)) >= mid_o) {
+                            m_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b1)));
+                        }
+                    }
+                }
+                for (int v = vec8 + tid; v < vocab; v += 256) {
+                    const uint16_t b0 = row_u16[v];
+                    if (is_finite_bf16(b0) && static_cast<uint32_t>(bf16_bits_to_ord(b0)) >= mid_o) {
+                        m_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b0)));
+                    }
+                }
+                m_loc = b_warp_sum_f64(m_loc);
+                if (lane == 0) s_wd[warp] = m_loc;
+                __syncthreads();
+                double tot_m = 0.0;
+                for (int w = 0; w < 8; ++w) tot_m += s_wd[w];
+                if (tot_m >= target_z) {
+                    lo_o = mid_o;
+                } else {
+                    hi_o = mid_o - 1u;
+                }
+                __syncthreads();
+            }
+            l_cut = ord_to_f32(static_cast<uint16_t>(lo_o));
+
+            double m_gt_loc = 0.0;
+            uint32_t eq_loc = 0u;
             for (int v = tid * 8; v < vec8; v += 256 * 8) {
-                const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
-                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                const uint4 raw = *reinterpret_cast<const uint4*>(row_u16 + v);
+                const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const float2 f = __bfloat1622float2(b2[i]);
-                    if (isfinite(f.x) && f.x >= mid) m_loc += exp((static_cast<double>(f.x) - max_l_d) * inv_t_d);
-                    if (isfinite(f.y) && f.y >= mid) m_loc += exp((static_cast<double>(f.y) - max_l_d) * inv_t_d);
+                    const uint16_t b0 = static_cast<uint16_t>(w[i] & 0xFFFFu);
+                    const uint16_t b1 = static_cast<uint16_t>(w[i] >> 16);
+                    if (is_finite_bf16(b0)) {
+                        const uint32_t o0 = static_cast<uint32_t>(bf16_bits_to_ord(b0));
+                        if (o0 > lo_o) m_gt_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b0)));
+                        else if (o0 == lo_o) eq_loc += 1u;
+                    }
+                    if (is_finite_bf16(b1)) {
+                        const uint32_t o1 = static_cast<uint32_t>(bf16_bits_to_ord(b1));
+                        if (o1 > lo_o) m_gt_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b1)));
+                        else if (o1 == lo_o) eq_loc += 1u;
+                    }
                 }
             }
             for (int v = vec8 + tid; v < vocab; v += 256) {
-                const float x = __bfloat162float(row_p[v]);
-                if (isfinite(x) && x >= mid) m_loc += exp((static_cast<double>(x) - max_l_d) * inv_t_d);
+                const uint16_t b0 = row_u16[v];
+                if (is_finite_bf16(b0)) {
+                    const uint32_t o0 = static_cast<uint32_t>(bf16_bits_to_ord(b0));
+                    if (o0 > lo_o) m_gt_loc += exp_d_exact(__bfloat162float(__ushort_as_bfloat16(b0)));
+                    else if (o0 == lo_o) eq_loc += 1u;
+                }
             }
-            m_loc = b_warp_sum_f64(m_loc);
-            if (lane == 0) s_wd[warp] = m_loc;
-            __syncthreads();
-            double tot_m = 0.0;
-            for (int w = 0; w < 8; ++w) tot_m += s_wd[w];
-            if (tot_m >= target_z) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-            __syncthreads();
-        }
-        // Snap l_cut to the largest actual BF16 logit <= hi with mass(>= l_cut) >= target_z:
-        // `lo` has mass(>= lo) >= target_z and `hi` has mass(>= hi) < target_z.
-        // Find max actual logit x in [lo, hi) -> that exact logit is the boundary tie value!
-        float bnd_v = lo;
-        double m_gt_loc = 0.0;
-        for (int v = tid * 8; v < vec8; v += 256 * 8) {
-            const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
-            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            m_gt_loc = b_warp_sum_f64(m_gt_loc);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __bfloat1622float2(b2[i]);
-                if (isfinite(f.x) && f.x >= lo && f.x <= hi) bnd_v = fmaxf(bnd_v, f.x);
-                if (isfinite(f.y) && f.y >= lo && f.y <= hi) bnd_v = fmaxf(bnd_v, f.y);
+            for (int off_s = 16; off_s > 0; off_s >>= 1) {
+                eq_loc += __shfl_xor_sync(0xFFFFFFFFu, eq_loc, off_s);
+            }
+            if (lane == 0) { s_wd[warp] = m_gt_loc; s_wi[warp] = eq_loc; }
+            __syncthreads();
+            m_gt = 0.0;
+            lcut_cnt = 0u;
+            for (int w = 0; w < 8; ++w) { m_gt += s_wd[w]; lcut_cnt += s_wi[w]; }
+            if (m_gt < target_z) {
+                const double tie_e = exp((static_cast<double>(l_cut) - max_l_d) * inv_t_d);
+                need_k = (tie_e > 0.0) ? static_cast<uint32_t>(ceil((target_z - m_gt) / tie_e)) : 1u;
+                if (need_k < 1u) need_k = 1u;
+                if (lcut_cnt > 0u && need_k > lcut_cnt) need_k = lcut_cnt;
             }
         }
-        for (int v = vec8 + tid; v < vocab; v += 256) {
-            const float x = __bfloat162float(row_p[v]);
-            if (isfinite(x) && x >= lo && x <= hi) bnd_v = fmaxf(bnd_v, x);
-        }
-        bnd_v = b_warp_max(bnd_v);
-        if (lane == 0) s_wv[warp] = bnd_v;
-        __syncthreads();
-        if (tid == 0) {
-            float bv = s_wv[0];
-            for (int w = 1; w < 8; ++w) bv = fmaxf(bv, s_wv[w]);
-            s_lo_init = bv;
-        }
-        __syncthreads();
-        l_cut = s_lo_init;
-
-        // Compute exact strictly-greater mass m_gt (lv > l_cut)
-        for (int v = tid * 8; v < vec8; v += 256 * 8) {
-            const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
-            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float2 f = __bfloat1622float2(b2[i]);
-                if (isfinite(f.x) && f.x > l_cut) m_gt_loc += exp((static_cast<double>(f.x) - max_l_d) * inv_t_d);
-                if (isfinite(f.y) && f.y > l_cut) m_gt_loc += exp((static_cast<double>(f.y) - max_l_d) * inv_t_d);
-            }
-        }
-        for (int v = vec8 + tid; v < vocab; v += 256) {
-            const float x = __bfloat162float(row_p[v]);
-            if (isfinite(x) && x > l_cut) m_gt_loc += exp((static_cast<double>(x) - max_l_d) * inv_t_d);
-        }
-        m_gt_loc = b_warp_sum_f64(m_gt_loc);
-        if (lane == 0) s_wd[warp] = m_gt_loc;
-        __syncthreads();
-        double m_gt = 0.0;
-        for (int w = 0; w < 8; ++w) m_gt += s_wd[w];
 
         // Deterministic ascending vocab-ID tie-break at exact lv == l_cut!
+        // Fast zero-scan path when all ties at l_cut are needed (e.g. lcut_cnt <= need_k)!
         if (m_gt >= target_z) {
             if (tid == 0) {
                 s_tie_max_id = 0u;
                 s_nuc_final = m_gt;
             }
-            // No ties at l_cut needed: shift l_cut slightly above via tie_max_id sentinel = UINT32_MAX?
-            // Use `tie_max_id = 0xFFFFFFFFu` to mean "exclude all ties at l_cut" -> check carefully:
-            // Better: keep `lv > l_cut || (lv == l_cut && v < tie_max_id)` where tie_max_id is EXCLUSIVE upper bound!
+        } else if (lcut_cnt > 0u && need_k >= lcut_cnt) {
+            const double tie_e = exp((static_cast<double>(l_cut) - max_l_d) * inv_t_d);
+            if (tid == 0) {
+                s_tie_max_id = static_cast<uint32_t>(vocab);
+                s_nuc_final = m_gt + static_cast<double>(lcut_cnt) * tie_e;
+            }
         } else {
             const double tie_e = exp((static_cast<double>(l_cut) - max_l_d) * inv_t_d);
-            const double need_mass = target_z - m_gt;
-            const uint32_t need_k = (tie_e > 0.0)
-                ? static_cast<uint32_t>(ceil(need_mass / tie_e))
-                : 1u;
             __shared__ uint32_t s_taken;
             __shared__ uint32_t s_wscan[9];
             if (tid == 0) {
@@ -1988,17 +2051,36 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
                 s_nuc_final = m_gt;
             }
             __syncthreads();
-            for (int base = 0; base < vocab; base += 256) {
+            // Vectorized 8x-wider (2048 elems/iter) deterministic ascending tie-break scan!
+            for (int base = 0; base < vocab; base += 2048) {
                 if (s_taken >= need_k) break;
-                const int v = base + tid;
-                const uint32_t hit = (v < vocab && __bfloat162float(row_p[v]) == l_cut) ? 1u : 0u;
-                uint32_t wi = hit;
+                const int v0 = base + tid * 8;
+                uint32_t hit_mask = 0u;
+                if (v0 + 8 <= vocab) {
+                    const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v0);
+                    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 f = __bfloat1622float2(b2[i]);
+                        if (f.x == l_cut) hit_mask |= (1u << (i * 2));
+                        if (f.y == l_cut) hit_mask |= (1u << (i * 2 + 1));
+                    }
+                } else {
+                    for (int i = 0; i < 8; ++i) {
+                        const int vv = v0 + i;
+                        if (vv < vocab && __bfloat162float(row_p[vv]) == l_cut) {
+                            hit_mask |= (1u << i);
+                        }
+                    }
+                }
+                const uint32_t hit_cnt = static_cast<uint32_t>(__popc(hit_mask));
+                uint32_t wi = hit_cnt;
                 #pragma unroll
                 for (int off_s = 1; off_s < 32; off_s <<= 1) {
                     const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, wi, off_s);
                     if (lane >= off_s) wi += up;
                 }
-                const uint32_t we = wi - hit;
+                const uint32_t we = wi - hit_cnt;
                 if (lane == 31) s_wscan[warp] = wi;
                 __syncthreads();
                 if (tid == 0) {
@@ -2012,11 +2094,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
                 }
                 __syncthreads();
                 const uint32_t taken = s_taken;
-                if (hit) {
-                    const uint32_t rank1 = taken + s_wscan[warp] + we + 1u;
-                    if (rank1 == need_k) {
-                        s_tie_max_id = static_cast<uint32_t>(v) + 1u; // exclusive bound: includes v!
-                        s_nuc_final = m_gt + static_cast<double>(need_k) * tie_e;
+                if (hit_cnt > 0u) {
+                    uint32_t r1 = taken + s_wscan[warp] + we;
+                    if (r1 < need_k && r1 + hit_cnt >= need_k) {
+                        for (int i = 0; i < 8; ++i) {
+                            if (hit_mask & (1u << i)) {
+                                r1 += 1u;
+                                if (r1 == need_k) {
+                                    s_tie_max_id = static_cast<uint32_t>(v0 + i) + 1u;
+                                    s_nuc_final = m_gt + static_cast<double>(need_k) * tie_e;
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 __syncthreads();
@@ -2062,7 +2152,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf
 // 4C. Exact 0.0000-TVD Sun et al. BlockVerify Stage 2 across ALL C streams in PARALLEL!
 //     Supports BOTH homogeneous scalar temperature AND single-launch mixed (T, greedy) per stream!
 //     Grid: (C, 1, 1), Block: (256, 1, 1)
-extern "C" __global__ void __launch_bounds__(256) qwen4_batch_block_verify_bf16_s2_kernel(
+extern "C" __global__ void __launch_bounds__(256, 2) qwen4_batch_block_verify_bf16_s2_kernel(
     const __nv_bfloat16* __restrict__ logits_bf16,    // [T_total, vocab]
     const BatchLeviathanRowDesc* __restrict__ descs,  // [T_total]
     const BatchVerifyRowInfo* __restrict__ row_info,  // [T_total]
@@ -2192,17 +2282,21 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_batch_block_verify_bf16_
     const double rho_rej = is_bonus ? 1.0 : s_rho_rej;
     const int nq = is_bonus ? 0 : min(16, static_cast<int>(s_desc.n_q));
     const double inv_t_d = 1.0 / static_cast<double>(temperature);
-    const double max_l_d = static_cast<double>(s_info.max_l);
+    const float max_l_f = s_info.max_l;
+    const double max_l_d = static_cast<double>(max_l_f);
     const float l_cut = s_info.l_cut;
     const uint32_t tie_max_id = s_info.tie_max_id;
     const double inv_nuc = (s_info.nuc_sum > 0.0) ? (1.0 / s_info.nuc_sum) : 0.0;
     const __nv_bfloat16* row_p = logits_bf16 + static_cast<int64_t>(row) * vocab;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(row_p) & 15u) == 0u);
+    const int vec8 = aligned16 ? (vocab & ~7) : 0;
 
     auto eval_p_v = [&](int v, float lv) -> double {
         if (!isfinite(lv)) return 0.0;
         const uint32_t vu = static_cast<uint32_t>(v);
         if (lv < l_cut || (lv == l_cut && vu >= tie_max_id)) return 0.0;
-        return exp((static_cast<double>(lv) - max_l_d) * inv_t_d) * inv_nuc;
+        const double e = exp((static_cast<double>(lv) - max_l_d) * inv_t_d);
+        return e * inv_nuc;
     };
 
     auto res_weight = [&](int v, float lv) -> double {
@@ -2222,7 +2316,17 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_batch_block_verify_bf16_
     };
 
     double my_sum = 0.0;
-    for (int v = tid; v < vocab; v += 256) {
+    for (int v = tid * 8; v < vec8; v += 256 * 8) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
+        const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
+            const float2 f = __bfloat1622float2(b2);
+            my_sum += res_weight(v + i * 2,     f.x);
+            my_sum += res_weight(v + i * 2 + 1, f.y);
+        }
+    }
+    for (int v = vec8 + tid; v < vocab; v += 256) {
         my_sum += res_weight(v, __bfloat162float(row_p[v]));
     }
 
@@ -2254,7 +2358,17 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_batch_block_verify_bf16_
     double my_use_we = we;
     if (use_pure_fallback) {
         my_use_sum = 0.0;
-        for (int v = tid; v < vocab; v += 256) {
+        for (int v = tid * 8; v < vec8; v += 256 * 8) {
+            const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
+            const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+            for (int i = 0; i < 4; ++i) {
+                const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
+                const float2 f = __bfloat1622float2(b2);
+                my_use_sum += eval_p_v(v + i * 2,     f.x);
+                my_use_sum += eval_p_v(v + i * 2 + 1, f.y);
+            }
+        }
+        for (int v = vec8 + tid; v < vocab; v += 256) {
             my_use_sum += eval_p_v(v, __bfloat162float(row_p[v]));
         }
         double pwi = my_use_sum;
@@ -2286,13 +2400,36 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_batch_block_verify_bf16_
         if (g_lo <= target && target < g_hi) {
             double acc = g_lo;
             uint32_t pick = s_chosen;
-            for (int v = tid; v < vocab; v += 256) {
+            bool done = false;
+            for (int v = tid * 8; v < vec8 && !done; v += 256 * 8) {
+                const uint4 raw = *reinterpret_cast<const uint4*>(row_p + v);
+                const uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
+                for (int i = 0; i < 4; ++i) {
+                    const __nv_bfloat162 b2 = *reinterpret_cast<const __nv_bfloat162*>(&w[i]);
+                    const float2 f = __bfloat1622float2(b2);
+                    const int v0 = v + i * 2;
+                    const double wt0 = use_pure_fallback ? eval_p_v(v0, f.x) : res_weight(v0, f.x);
+                    if (wt0 > 0.0) {
+                        acc += wt0;
+                        pick = static_cast<uint32_t>(v0);
+                        if (acc > target) { done = true; break; }
+                    }
+                    const int v1 = v0 + 1;
+                    const double wt1 = use_pure_fallback ? eval_p_v(v1, f.y) : res_weight(v1, f.y);
+                    if (wt1 > 0.0) {
+                        acc += wt1;
+                        pick = static_cast<uint32_t>(v1);
+                        if (acc > target) { done = true; break; }
+                    }
+                }
+            }
+            for (int v = vec8 + tid; v < vocab && !done; v += 256) {
                 const float lv = __bfloat162float(row_p[v]);
                 const double wt = use_pure_fallback ? eval_p_v(v, lv) : res_weight(v, lv);
                 if (wt > 0.0) {
                     acc += wt;
                     pick = static_cast<uint32_t>(v);
-                    if (acc > target) break;
+                    if (acc > target) { done = true; break; }
                 }
             }
             s_chosen = (pick < static_cast<uint32_t>(vocab)) ? pick : s_chosen;

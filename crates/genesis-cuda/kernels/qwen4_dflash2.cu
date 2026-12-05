@@ -699,6 +699,105 @@ extern "C" __global__ void __launch_bounds__(256) q4df_grouped_dyn_conv_kernel(
 }
 
 // ============================================================================
+// Wave 1A-3B (sglang#55399): Fused GroupedDynConv(phase=1) + Residual Add + Plain RMSNorm!
+// Eliminates 10 kernel launches + 10 d_h HBM round-trips per DFlash2 draft round!
+// Grid: (B, 1, 1), Block: (256, 1, 1) (8 contiguous channels/thread inside 1 group_size=16!)
+// NOTE: `resid` and `y_out` may alias (`d_h` in-place!) -> intentionally non-__restrict__!
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256) q4df_grouped_dyn_conv_resid_rmsnorm_kernel(
+    const __nv_bfloat16* __restrict__ x_in,       // [B, 2048]
+    const __nv_bfloat16* __restrict__ delta,      // [B, 512] (phase=1 at +256)
+    const __nv_bfloat16* __restrict__ base_k,     // [2, 2, 2048] (phase=1 at +4096)
+    const __nv_bfloat16* resid,                   // [B, 2048] (may alias y_out!)
+    __nv_bfloat16* y_out,                         // [B, 2048] (updated residual d_h)
+    const __nv_bfloat16* __restrict__ ln_w,       // [2048] plain RMSNorm weight
+    __nv_bfloat16* __restrict__ norm_out,         // [B, 2048] normalized output
+    float eps
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+
+    const int t   = static_cast<int>(blockIdx.x);  // 0..B-1
+    const int tid = static_cast<int>(threadIdx.x); // 0..255
+    const int c0  = tid * 8;                       // 0..2040 step 8 (all 8 inside 1 group!)
+    const int grp = tid >> 1;                      // 0..127 (group_size = 16)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int d_base = t * 512 + 256; // phase = 1
+    const float d0 = __bfloat162float(delta[d_base + grp]);
+    const float d1 = __bfloat162float(delta[d_base + 128 + grp]);
+
+    const uint4 bk0_u = *reinterpret_cast<const uint4*>(base_k + 4096 + c0);
+    const uint4 bk1_u = *reinterpret_cast<const uint4*>(base_k + 6144 + c0);
+    const uint4 xc_u  = *reinterpret_cast<const uint4*>(x_in + static_cast<int64_t>(t) * 2048 + c0);
+    const uint4 xp_u  = (t > 0)
+        ? *reinterpret_cast<const uint4*>(x_in + static_cast<int64_t>(t - 1) * 2048 + c0)
+        : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 res_u = *reinterpret_cast<const uint4*>(resid + static_cast<int64_t>(t) * 2048 + c0);
+
+    const uint32_t bk0_w[4] = {bk0_u.x, bk0_u.y, bk0_u.z, bk0_u.w};
+    const uint32_t bk1_w[4] = {bk1_u.x, bk1_u.y, bk1_u.z, bk1_u.w};
+    const uint32_t xc_w[4]  = {xc_u.x,  xc_u.y,  xc_u.z,  xc_u.w};
+    const uint32_t xp_w[4]  = {xp_u.x,  xp_u.y,  xp_u.z,  xp_u.w};
+    const uint32_t res_w[4] = {res_u.x, res_u.y, res_u.z, res_u.w};
+
+    // Stage rounded BF16 residual into SMEM (4 KiB) so the fused RMSNorm reproduces the EXACT
+    // strided channel assignment (c = tid + i*256) and reduction order of q4df_rmsnorm_plain_kernel!
+    __shared__ __nv_bfloat16 s_y[2048];
+    uint32_t y_pack[4];
+
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 k0f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bk0_w[i]));
+        const float2 k1f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&bk1_w[i]));
+        const float2 xcf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xc_w[i]));
+        const float2 xpf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xp_w[i]));
+        const float2 rf  = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&res_w[i]));
+
+        const float c_lo = __bfloat162float(__float2bfloat16(fmaf(k0f.x + d0, xcf.x, (k1f.x + d1) * xpf.x)));
+        const float c_hi = __bfloat162float(__float2bfloat16(fmaf(k0f.y + d0, xcf.y, (k1f.y + d1) * xpf.y)));
+        const __nv_bfloat16 y_lo = __float2bfloat16(rf.x + c_lo);
+        const __nv_bfloat16 y_hi = __float2bfloat16(rf.y + c_hi);
+        const __nv_bfloat162 y2 = __halves2bfloat162(y_lo, y_hi);
+        y_pack[i] = *reinterpret_cast<const uint32_t*>(&y2);
+    }
+
+    const uint4 y_u4 = make_uint4(y_pack[0], y_pack[1], y_pack[2], y_pack[3]);
+    *reinterpret_cast<uint4*>(y_out + static_cast<int64_t>(t) * 2048 + c0) = y_u4;
+    *reinterpret_cast<uint4*>(s_y + c0) = y_u4;
+    __syncthreads();
+
+    float vals[8];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = tid + i * 256;
+        const float v = __bfloat162float(s_y[c]);
+        vals[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    sq = warp_reduce_sum(sq);
+    __shared__ float s_w[8];
+    __shared__ float s_ir;
+    if (lane == 0) s_w[warp] = sq;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3] + s_w[4] + s_w[5] + s_w[6] + s_w[7];
+        s_ir = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+    }
+    __syncthreads();
+    const float ir = s_ir;
+    __nv_bfloat16* np = norm_out + static_cast<int64_t>(t) * 2048;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = tid + i * 256;
+        const float w = __bfloat162float(__ldg(ln_w + c));
+        np[c] = __float2bfloat16(vals[i] * ir * w);
+    }
+}
+
+// ============================================================================
 // Kernel 6: q4df_ctx_kv_write_kernel
 // Plain k_norm + FP64 NeoX 128-dim RoPE (theta=1e7) -> circular SWA-2048 BF16 KV ring!
 // Grid: (2, T, 1), Block: (128, 1, 1)
