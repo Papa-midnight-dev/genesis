@@ -185,19 +185,6 @@ __device__ __forceinline__ void qsa_mma_m16n8k32_mxfp8(
     );
 }
 
-__device__ __forceinline__ void qsa_mma_m16n8k16_bf16_f32(
-    float& d0, float& d1, float& d2, float& d3,
-    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
-    uint32_t b0, uint32_t b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
-
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -1141,9 +1128,9 @@ extern "C" __global__ void __launch_bounds__(256) qsa_sparse_attn_decode_splitk_
                 dot = fmaf(q_reg[7], k1.w, dot);
                 dot = warp_reduce_sum(dot);
 
-                float new_m = fmaxf(m_reg, dot);
-                float scale_old = (l_reg > 0.0f) ? expf(m_reg - new_m) : 0.0f;
-                float p = expf(dot - new_m);
+                const float new_m = fmaxf(m_reg, dot);
+                const float scale_old = (l_reg > 0.0f) ? __expf(m_reg - new_m) : 0.0f;
+                const float p = __expf(dot - new_m);
                 l_reg = l_reg * scale_old + p;
                 m_reg = new_m;
 
@@ -1204,10 +1191,8 @@ extern "C" __global__ void __launch_bounds__(256) qsa_sparse_attn_decode_splitk_
         part_l[pm_idx] = l_reg;
     }
     float* po = part_o + pm_idx * 256 + lane * 8;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        po[i] = o_reg[i];
-    }
+    *reinterpret_cast<float4*>(po)     = make_float4(o_reg[0], o_reg[1], o_reg[2], o_reg[3]);
+    *reinterpret_cast<float4*>(po + 4) = make_float4(o_reg[4], o_reg[5], o_reg[6], o_reg[7]);
 
     __syncthreads();
 }

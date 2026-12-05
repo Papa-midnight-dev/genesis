@@ -79,6 +79,7 @@ pub struct Qwen4Kernels {
     fn_gdn_rmsnorm_gated_mxfp8_pre: CudaFunction,
     fn_gdn_verify_replay_b8: CudaFunction,
     fn_gdn_conv1d_verify_replay_b8: CudaFunction,
+    fn_gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8: CudaFunction,
     fn_gdn_flush_diary_b8: CudaFunction,
 
     // QSA
@@ -113,12 +114,14 @@ pub struct Qwen4Kernels {
     fn_hc_up_mix_mxfp8_w: CudaFunction,
     fn_hc_up_mix_mxfp8_w_64cta: CudaFunction,
     fn_hc_up_mix_mxfp8_w_quant: CudaFunction,
+    fn_hc_up_mix_mxfp8_w_quant_256cta: CudaFunction,
 
     // PLE & MTP
     fn_ple_dequant_fp8: CudaFunction,
     fn_ple_norm_gate_conv: CudaFunction,
     fn_ple_dilated_conv_inject: CudaFunction,
     fn_ple_commit_conv_ring: CudaFunction,
+    fn_commit_all_rings: CudaFunction,
     fn_mtp_pre_fc_norm: CudaFunction,
     fn_mtp_fuse_and_rms_stats: CudaFunction,
 
@@ -143,6 +146,7 @@ pub struct Qwen4Kernels {
     fn_moe_w13_union_nvfp4: CudaFunction,
     fn_moe_w2_union_nvfp4: CudaFunction,
     fn_router_gemm_bf16_w_splitk: CudaFunction,
+    fn_router_gemm_topk8_union_w: CudaFunction,
     fn_router_topk8_union_scale: CudaFunction,
     fn_moe_w13_union_nvfp4_w8: CudaFunction,
     fn_moe_w2_union_nvfp4_w8: CudaFunction,
@@ -212,6 +216,8 @@ impl Qwen4Kernels {
             fn_gdn_rmsnorm_gated_mxfp8_pre: mod_gdn.function("gdn_rmsnorm_gated_sigmoid_mxfp8_prefill_kernel")?,
             fn_gdn_verify_replay_b8: mod_gdn.function("gdn_verify_replay_b8_kernel")?,
             fn_gdn_conv1d_verify_replay_b8: mod_gdn.function("gdn_conv1d_verify_replay_b8_kernel")?,
+            fn_gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8: mod_gdn
+                .function("gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8_kernel")?,
             fn_gdn_flush_diary_b8: mod_gdn.function("gdn_flush_diary_b8_kernel")?,
 
             fn_qsa_qk_norm_rope_kv: mod_qsa.function("qsa_qk_norm_rope_kv_write_kernel")?,
@@ -244,11 +250,14 @@ impl Qwen4Kernels {
             fn_hc_up_mix_mxfp8_w: mod_hc.function("hc_up_mix_mxfp8_w_kernel")?,
             fn_hc_up_mix_mxfp8_w_64cta: mod_hc.function("hc_up_mix_mxfp8_w_64cta_kernel")?,
             fn_hc_up_mix_mxfp8_w_quant: mod_hc.function("hc_up_mix_mxfp8_w_quant_kernel")?,
+            fn_hc_up_mix_mxfp8_w_quant_256cta: mod_hc
+                .function("hc_up_mix_mxfp8_w_quant_256cta_kernel")?,
 
             fn_ple_dequant_fp8: mod_ple.function("ple_dequant_fp8_kernel")?,
             fn_ple_norm_gate_conv: mod_ple.function("ple_norm_gate_and_normconv_kernel")?,
             fn_ple_dilated_conv_inject: mod_ple.function("ple_dilated_conv_inject_kernel")?,
             fn_ple_commit_conv_ring: mod_ple.function("ple_commit_conv_ring_kernel")?,
+            fn_commit_all_rings: mod_ple.function("qwen4_commit_all_rings_kernel")?,
             fn_mtp_pre_fc_norm: mod_ple.function("mtp_pre_fc_norm_kernel")?,
             fn_mtp_fuse_and_rms_stats: mod_ple.function("mtp_fuse_and_rms_stats_kernel")?,
 
@@ -272,6 +281,8 @@ impl Qwen4Kernels {
             fn_moe_w13_union_nvfp4: mod_moe.function("qwen4_moe_w13_union_nvfp4_kernel")?,
             fn_moe_w2_union_nvfp4: mod_moe.function("qwen4_moe_w2_union_nvfp4_kernel")?,
             fn_router_gemm_bf16_w_splitk: mod_moe.function("qwen4_router_gemm_bf16_w_splitk_kernel")?,
+            fn_router_gemm_topk8_union_w: mod_moe
+                .function("qwen4_router_gemm_topk8_union_w_kernel")?,
             fn_router_topk8_union_scale: mod_moe.function("qwen4_router_topk8_union_scale_kernel")?,
             fn_moe_w13_union_nvfp4_w8: mod_moe.function("qwen4_moe_w13_union_nvfp4_w8_kernel")?,
             fn_moe_w2_union_nvfp4_w8: mod_moe.function("qwen4_moe_w2_union_nvfp4_w8_kernel")?,
@@ -2505,6 +2516,32 @@ impl Qwen4Kernels {
             .launch_pdl((32, 1, 1), (256, 1, 1), 0, stream, &mut params)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn commit_all_rings(
+        &self,
+        stream: &CudaStream,
+        ptr_table: CUdeviceptr,
+        start_pos_ptr: CUdeviceptr,
+        start_pos_scalar: i32,
+        n_acc_ptr: CUdeviceptr,
+        n_acc_scalar: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = ptr_table;
+        let mut a1 = start_pos_ptr;
+        let mut a2 = start_pos_scalar;
+        let mut a3 = n_acc_ptr;
+        let mut a4 = n_acc_scalar;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+        ];
+        self.fn_commit_all_rings
+            .launch_pdl((41, 1, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
     // ------------------------------------------------------------------------
     // Dense GEMV + MoE + LM-Head Kernels
     // ------------------------------------------------------------------------
@@ -3644,6 +3681,80 @@ impl Qwen4Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8(
+        &self,
+        stream: &CudaStream,
+        s_state: CUdeviceptr,
+        qkvz_in: CUdeviceptr,
+        conv_w: CUdeviceptr,
+        conv_ring: CUdeviceptr,
+        a_in: CUdeviceptr,
+        b_in: CUdeviceptr,
+        a_log: CUdeviceptr,
+        dt_bias: CUdeviceptr,
+        norm_w: CUdeviceptr,
+        core_out: CUdeviceptr,
+        act_q_out: CUdeviceptr,
+        act_s_out: CUdeviceptr,
+        head_done: CUdeviceptr,
+        diary_k: CUdeviceptr,
+        diary_delta: CUdeviceptr,
+        diary_alpha: CUdeviceptr,
+        pos_base_ptr: CUdeviceptr,
+        replay_meta_ptr: CUdeviceptr,
+        diary_cap: i32,
+        ab_stride: i32,
+        w: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = s_state;
+        let mut a1 = qkvz_in;
+        let mut a2 = conv_w;
+        let mut a3 = conv_ring;
+        let mut a4 = a_in;
+        let mut a5 = b_in;
+        let mut a6 = a_log;
+        let mut a7 = dt_bias;
+        let mut a8 = norm_w;
+        let mut a9 = core_out;
+        let mut a10 = act_q_out;
+        let mut a11 = act_s_out;
+        let mut a12 = head_done;
+        let mut a13 = diary_k;
+        let mut a14 = diary_delta;
+        let mut a15 = diary_alpha;
+        let mut a16 = pos_base_ptr;
+        let mut a17 = replay_meta_ptr;
+        let mut a18 = diary_cap;
+        let mut a19 = ab_stride;
+        let mut a20 = w;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+            &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void,
+            &mut a13 as *mut _ as *mut c_void,
+            &mut a14 as *mut _ as *mut c_void,
+            &mut a15 as *mut _ as *mut c_void,
+            &mut a16 as *mut _ as *mut c_void,
+            &mut a17 as *mut _ as *mut c_void,
+            &mut a18 as *mut _ as *mut c_void,
+            &mut a19 as *mut _ as *mut c_void,
+            &mut a20 as *mut _ as *mut c_void,
+        ];
+        self.fn_gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8
+            .launch_pdl((8, 32, 1), (128, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn gdn_flush_diary_b8(
         &self,
         stream: &CudaStream,
@@ -4147,6 +4258,76 @@ impl Qwen4Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn hc_up_mix_mxfp8_w_quant_256cta(
+        &self,
+        stream: &CudaStream,
+        a_in: CUdeviceptr,
+        r_wide: CUdeviceptr,
+        inv_rms: CUdeviceptr,
+        w_norm: CUdeviceptr,
+        w_up_q: CUdeviceptr,
+        w_up_s: CUdeviceptr,
+        sval_scratch: CUdeviceptr,
+        tile_done: CUdeviceptr,
+        mixed_out: CUdeviceptr,
+        mixed_q_out: CUdeviceptr,
+        mixed_s_out: CUdeviceptr,
+        dflash_tap_out: CUdeviceptr,
+        dflash_tap_stride: i32,
+        dflash_tap_col_offset: i32,
+        w: i32,
+        part_a_in: CUdeviceptr,
+        inj_out: CUdeviceptr,
+        part_row_stride: i32,
+    ) -> CudaResult<()> {
+        if part_a_in != 0 && inj_out != 0 && part_row_stride < 260 {
+            return Err(crate::CudaError::InvalidArgument(format!(
+                "hc_up_mix_mxfp8_w_quant_256cta requires part_row_stride >= 260 when inj_out is set (got {part_row_stride})"
+            )));
+        }
+        let mut a0 = a_in;
+        let mut a1 = r_wide;
+        let mut a2 = inv_rms;
+        let mut a3 = w_norm;
+        let mut a4 = w_up_q;
+        let mut a5 = w_up_s;
+        let mut a6 = sval_scratch;
+        let mut a7 = tile_done;
+        let mut a8 = mixed_out;
+        let mut a9 = mixed_q_out;
+        let mut a10 = mixed_s_out;
+        let mut a11 = dflash_tap_out;
+        let mut a12 = dflash_tap_stride;
+        let mut a13 = dflash_tap_col_offset;
+        let mut a14 = w;
+        let mut a15 = part_a_in;
+        let mut a16 = inj_out;
+        let mut a17 = part_row_stride;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+            &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void,
+            &mut a13 as *mut _ as *mut c_void,
+            &mut a14 as *mut _ as *mut c_void,
+            &mut a15 as *mut _ as *mut c_void,
+            &mut a16 as *mut _ as *mut c_void,
+            &mut a17 as *mut _ as *mut c_void,
+        ];
+        self.fn_hc_up_mix_mxfp8_w_quant_256cta
+            .launch_pdl((64, 4, 1), (128, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn quantize_bf16_to_mxfp8(
         &self,
         stream: &CudaStream,
@@ -4499,6 +4680,63 @@ impl Qwen4Kernels {
         ];
         let gx = ((n + 15) / 16) as u32;
         self.fn_router_gemm_bf16_w_splitk
+            .launch_pdl((gx, 4, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn qwen4_router_gemm_topk8_union_w(
+        &self,
+        stream: &CudaStream,
+        x_in: CUdeviceptr,
+        w_bf16: CUdeviceptr,
+        part_logits_out: CUdeviceptr,
+        tile_done: CUdeviceptr,
+        logits_out: CUdeviceptr,
+        topk_ids: CUdeviceptr,
+        topk_weights: CUdeviceptr,
+        shared_gate_out: CUdeviceptr,
+        unique_experts: CUdeviceptr,
+        expert_tok_mask: CUdeviceptr,
+        expert_slot_map: CUdeviceptr,
+        n_uniq_out: CUdeviceptr,
+        w: i32,
+        n: i32,
+        k: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = x_in;
+        let mut a1 = w_bf16;
+        let mut a2 = part_logits_out;
+        let mut a3 = tile_done;
+        let mut a4 = logits_out;
+        let mut a5 = topk_ids;
+        let mut a6 = topk_weights;
+        let mut a7 = shared_gate_out;
+        let mut a8 = unique_experts;
+        let mut a9 = expert_tok_mask;
+        let mut a10 = expert_slot_map;
+        let mut a11 = n_uniq_out;
+        let mut a12 = w;
+        let mut a13 = n;
+        let mut a14 = k;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+            &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void,
+            &mut a13 as *mut _ as *mut c_void,
+            &mut a14 as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 15) / 16) as u32;
+        self.fn_router_gemm_topk8_union_w
             .launch_pdl((gx, 4, 1), (256, 1, 1), 0, stream, &mut params)
     }
 

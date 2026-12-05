@@ -119,6 +119,34 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
                 w as i32,
             )
             .unwrap();
+            let d_gdn_aq = ctx.alloc_zeroed::<u8>(w * 4096).unwrap();
+            let d_gdn_as = ctx.alloc_zeroed::<u8>(w * 128).unwrap();
+            let d_gdn_hd = ctx.alloc_zeroed::<i32>(32).unwrap();
+            q4.gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8(
+                &stream,
+                d_s.device_ptr(),
+                d_qkvz.device_ptr(),
+                d_cw.device_ptr(),
+                d_ring.device_ptr(),
+                d_ab.device_ptr(),
+                d_ab.device_ptr() + 64,
+                d_alog.device_ptr(),
+                d_dtb.device_ptr(),
+                d_nw.device_ptr(),
+                d_core.device_ptr(),
+                d_gdn_aq.device_ptr(),
+                d_gdn_as.device_ptr(),
+                d_gdn_hd.device_ptr(),
+                d_dk.device_ptr(),
+                d_dd.device_ptr(),
+                d_da.device_ptr(),
+                d_pos.device_ptr(),
+                d_meta.device_ptr(),
+                16,
+                64,
+                w as i32,
+            )
+            .unwrap();
             q4.gdn_flush_diary_b8(
                 &stream,
                 d_s.device_ptr(),
@@ -383,6 +411,31 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
                 8,
             )
             .unwrap();
+            // Wave 3: 256-CTA Stream-Split HC up_mix + MXFP8 quant!
+            let d_sval_scr = ctx.alloc_zeroed::<f32>(8 * 8192).unwrap();
+            let d_up_done = ctx.alloc_zeroed::<i32>(64).unwrap();
+            q4.hc_up_mix_mxfp8_w_quant_256cta(
+                &stream,
+                d_a.device_ptr(),
+                d_r.device_ptr(),
+                d_ir.device_ptr(),
+                d_wn.device_ptr(),
+                d_wup_q.device_ptr(),
+                d_wup_s.device_ptr(),
+                d_sval_scr.device_ptr(),
+                d_up_done.device_ptr(),
+                d_mix.device_ptr(),
+                d_xq_s.device_ptr(),
+                d_xs_s.device_ptr(),
+                d_taps.device_ptr(),
+                10_240,
+                0,
+                8,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
             let d_y_sk4 = ctx.alloc_zeroed::<f32>(16 * 4 * 2048).unwrap();
             let d_w_ab = ctx.alloc_zeroed::<u8>(64 * 2048 * 2).unwrap();
             let d_y_ab = ctx.alloc_zeroed::<u8>(16 * 64 * 2).unwrap();
@@ -489,6 +542,26 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
                 d_sm.device_ptr(),
                 d_nu.device_ptr(),
                 8,
+            )
+            .unwrap();
+            // Wave 3: 1-Launch Fused Router GEMM + TopK8 + Union!
+            q4.qwen4_router_gemm_topk8_union_w(
+                &stream,
+                d_mix.device_ptr(),
+                d_rw.device_ptr(),
+                d_rpart.device_ptr(),
+                d_rsk_done.device_ptr(),
+                d_rlog.device_ptr(),
+                d_tids.device_ptr(),
+                d_tw.device_ptr(),
+                d_sg.device_ptr(),
+                d_ue.device_ptr(),
+                d_tm.device_ptr(),
+                d_sm.device_ptr(),
+                d_nu.device_ptr(),
+                8,
+                257,
+                2048,
             )
             .unwrap();
             q4.qwen4_moe_w13_union_nvfp4_w8(
@@ -717,7 +790,7 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
         let d_qr = ctx.alloc_zeroed::<u8>(8 * 16 * 128 * 2).unwrap();
         let d_kd = ctx.alloc_zeroed::<u8>(8 * 2 * 128 * 2).unwrap();
         let d_vd = ctx.alloc_zeroed::<u8>(8 * 2 * 128 * 2).unwrap();
-        let d_meta = ctx.alloc_from_slice(&[64i32, 64, 10, 0]).unwrap();
+        let d_meta = ctx.alloc_from_slice(&[69i32, 69, 10, 0]).unwrap();
 
         let v_hot = 1024usize;
         let hot_ids: Vec<u32> = (0..v_hot as u32).collect();
@@ -726,8 +799,8 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
         let d_hlms = ctx.alloc_from_slice(&vec![127u8; v_hot * 64]).unwrap();
         let d_dstq = ctx.alloc_zeroed::<u8>(v_hot * 2048).unwrap();
         let d_dsts = ctx.alloc_zeroed::<u8>(v_hot * 64).unwrap();
-        let d_tv = ctx.alloc_zeroed::<f32>(7 * 4 * 16).unwrap();
-        let d_ti = ctx.alloc_zeroed::<u32>(7 * 4 * 16).unwrap();
+        let d_tv = ctx.alloc_zeroed::<f32>(7 * 8 * 16).unwrap();
+        let d_ti = ctx.alloc_zeroed::<u32>(7 * 8 * 16).unwrap();
         let d_cv = ctx.alloc_zeroed::<f32>(7 * 16).unwrap();
         let d_ci = ctx.alloc_zeroed::<u32>(7 * 16).unwrap();
         let d_hp = ctx.alloc_zeroed::<f32>(7 * 256).unwrap();
@@ -754,33 +827,65 @@ fn ci_racecheck_qwen4_phase4_all_kernels() {
         let d_po32 = ctx.alloc_zeroed::<f32>(8 * 16 * 32 * 128).unwrap();
         let d_pm32 = ctx.alloc_zeroed::<f32>(8 * 16 * 32).unwrap();
         let d_pl32 = ctx.alloc_zeroed::<f32>(8 * 16 * 32).unwrap();
+        let d_sk_part = ctx.alloc_zeroed::<f32>(8 * 2048 * 4).unwrap();
+        let d_sk_done = ctx.alloc_zeroed::<i32>(128).unwrap();
+        let d_sel_pair = ctx.alloc_zeroed::<f32>(7 * 16 * 16).unwrap();
+        let d_nv_down_q = ctx.alloc_zeroed::<u8>(2048 * 3072).unwrap();
+        let d_nv_down_s = ctx.alloc_from_slice(&vec![0x38u8; 2048 * 384]).unwrap();
+        let d_mid6144 = ctx.alloc_zeroed::<u8>(8 * 6144 * 2).unwrap();
         unsafe {
             dfk.rmsnorm_plain(&stream, d_h.device_ptr(), d_wln.device_ptr(), d_hn.device_ptr(), b, 1e-6).unwrap();
             dfk.gemv_mxfp8_b8(&stream, d_hn.device_ptr(), d_df_xq.device_ptr(), d_df_xs.device_ptr(), d_wq.device_ptr(), d_ws.device_ptr(), d_qkv.device_ptr(), b, 2560, 2048).unwrap();
             dfk.swiglu_mxfp8_b8(&stream, d_hn.device_ptr(), d_df_xq.device_ptr(), d_df_xs.device_ptr(), d_wgq.device_ptr(), d_wgs.device_ptr(), d_wgq.device_ptr(), d_wgs.device_ptr(), d_mid.device_ptr(), b, 256).unwrap();
             dfk.gemv_nvfp4_b8(&stream, d_hn.device_ptr(), d_nv_wq.device_ptr(), d_nv_ws.device_ptr(), 0.01f32, d_qkv.device_ptr(), b, 2560, 2048).unwrap();
+            dfk.gemv_nvfp4_b8_sk3(&stream, d_mid6144.device_ptr(), d_nv_down_q.device_ptr(), d_nv_down_s.device_ptr(), 0.01f32, d_sk_part.device_ptr(), d_sk_done.device_ptr(), d_hc.device_ptr(), b, 2048, 6144).unwrap();
             dfk.swiglu_nvfp4_b8(&stream, d_hn.device_ptr(), d_nv_wq.device_ptr(), d_nv_ws.device_ptr(), 0.01f32, d_nv_wq.device_ptr(), d_nv_ws.device_ptr(), 0.01f32, d_mid.device_ptr(), b, 256).unwrap();
             dfk.gemv_bf16_b8(&stream, d_hn.device_ptr(), d_wcp.device_ptr(), d_delta.device_ptr(), b, 512, 2048, false).unwrap();
+            dfk.gemv_bf16_b8_hmma_sk4(&stream, d_hn.device_ptr(), d_wcp.device_ptr(), d_sk_part.device_ptr(), d_sk_done.device_ptr(), d_delta.device_ptr(), b, 512, 2048, false).unwrap();
             dfk.grouped_dyn_conv(&stream, d_hn.device_ptr(), d_delta.device_ptr(), d_base.device_ptr(), d_h.device_ptr(), d_hc.device_ptr(), b, 0, false).unwrap();
             dfk.grouped_dyn_conv(&stream, d_hc.device_ptr(), d_delta.device_ptr(), d_base.device_ptr(), d_h.device_ptr(), d_h.device_ptr(), b, 1, true).unwrap();
             dfk.grouped_dyn_conv_resid_rmsnorm(&stream, d_hc.device_ptr(), d_delta.device_ptr(), d_base.device_ptr(), d_h.device_ptr(), d_h.device_ptr(), d_wln.device_ptr(), d_hn.device_ptr(), b, 1e-6).unwrap();
             dfk.ctx_kv_write(&stream, d_kvraw.device_ptr(), d_qn.device_ptr(), d_kring.device_ptr(), d_vring.device_ptr(), 0, 0, b, 1e-6).unwrap();
             dfk.draft_qk_norm_rope(&stream, d_qkv.device_ptr(), d_qn.device_ptr(), d_qn.device_ptr(), d_qr.device_ptr(), d_kd.device_ptr(), d_vd.device_ptr(), d_meta.device_ptr(), 0, b, 1e-6).unwrap();
             dfk.causal_swa_attn(&stream, d_qr.device_ptr(), d_kring.device_ptr(), d_vring.device_ptr(), d_kd.device_ptr(), d_vd.device_ptr(), d_po32.device_ptr(), d_pm32.device_ptr(), d_pl32.device_ptr(), d_hc.device_ptr(), d_meta.device_ptr(), 0, b, 32).unwrap();
+            dfk.causal_swa_attn_fused(&stream, d_qr.device_ptr(), d_kring.device_ptr(), d_vring.device_ptr(), d_kd.device_ptr(), d_vd.device_ptr(), d_po32.device_ptr(), d_pm32.device_ptr(), d_pl32.device_ptr(), d_sk_done.device_ptr(), d_hc.device_ptr(), d_meta.device_ptr(), 0, b, 16).unwrap();
             dfk.gather_hot_mxfp8_rows(&stream, d_hlmq.device_ptr(), d_hlms.device_ptr(), d_hids.device_ptr(), d_dstq.device_ptr(), d_dsts.device_ptr(), v_hot as i32).unwrap();
             dfk.gather_hot_mxfp8_to_nvfp4(&stream, d_hlmq.device_ptr(), d_hlms.device_ptr(), d_hids.device_ptr(), d_nv_hlmq.device_ptr(), d_nv_hlms.device_ptr(), d_nv_hlms2.device_ptr(), v_hot as i32).unwrap();
             dfk.hot_vocab_lm_head_topk16(&stream, d_h.device_ptr() + 4096, d_df_xq.device_ptr(), d_df_xs.device_ptr(), d_dstq.device_ptr(), d_dsts.device_ptr(), d_hids.device_ptr(), d_tv.device_ptr(), d_ti.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), v_hot as i32, 7).unwrap();
             dfk.hot_vocab_nvfp4_topk16(&stream, d_h.device_ptr() + 4096, d_nv_hlmq.device_ptr(), d_nv_hlms.device_ptr(), d_nv_hlms2.device_ptr(), d_hids.device_ptr(), d_tv.device_ptr(), d_ti.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), v_hot as i32, 7).unwrap();
             dfk.candidate_selector(&stream, d_hp.device_ptr(), d_cb.device_ptr(), d_cb.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), d_meta.device_ptr(), d_dtoks.device_ptr(), 0, d_conf.device_ptr(), 0.0, 0, 7).unwrap();
             dfk.candidate_selector(&stream, d_hp.device_ptr(), d_cb.device_ptr(), d_cb.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), d_meta.device_ptr(), d_dtoks.device_ptr(), d_descs.device_ptr(), d_conf.device_ptr(), 0.5, 42, 7).unwrap();
+            dfk.candidate_selector_parallel(&stream, d_hp.device_ptr(), d_cb.device_ptr(), d_cb.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), d_meta.device_ptr(), d_sel_pair.device_ptr(), d_sk_done.device_ptr(), d_dtoks.device_ptr(), 0, d_conf.device_ptr(), 0.0, 0, 7).unwrap();
+            dfk.candidate_selector_parallel(&stream, d_hp.device_ptr(), d_cb.device_ptr(), d_cb.device_ptr(), d_cv.device_ptr(), d_ci.device_ptr(), d_meta.device_ptr(), d_sel_pair.device_ptr(), d_sk_done.device_ptr(), d_dtoks.device_ptr(), d_descs.device_ptr(), d_conf.device_ptr(), 0.5, 42, 7).unwrap();
 
             q4.mtp_pre_fc_norm(&stream, d_h.device_ptr(), d_r39.device_ptr(), d_wln.device_ptr(), d_wpnh.device_ptr(), d_hn.device_ptr(), d_hnorm.device_ptr(), 4, 1e-6).unwrap();
             q4.mtp_fuse_and_rms_stats(&stream, d_hn.device_ptr(), d_hnorm.device_ptr(), d_fused.device_ptr(), d_ir.device_ptr(), 4, 1e-6).unwrap();
+
+            // Wave 3: 1-Launch 41-CTA Ring Commit (1 PLE + 30 GDN + 10 QSA)!
+            let d_ple_src = ctx.alloc_zeroed::<u8>(8 * 8192 * 2).unwrap();
+            let d_ple_dst = ctx.alloc_zeroed::<u8>(9 * 8192 * 2).unwrap();
+            let d_gdn_src = ctx.alloc_zeroed::<u8>(8 * 12_288 * 2).unwrap();
+            let d_gdn_dst = ctx.alloc_zeroed::<u8>(4 * 8192 * 2).unwrap();
+            let d_qsa_src = ctx.alloc_zeroed::<u8>(8 * 640 * 2).unwrap();
+            let d_qsa_dst = ctx.alloc_zeroed::<u8>(3 * 128 * 2).unwrap();
+            let mut ptr_tbl = vec![0u64; 82];
+            ptr_tbl[0] = d_ple_src.device_ptr();
+            ptr_tbl[1] = d_ple_dst.device_ptr();
+            for i in 1..=30 {
+                ptr_tbl[i * 2] = d_gdn_src.device_ptr();
+                ptr_tbl[i * 2 + 1] = d_gdn_dst.device_ptr();
+            }
+            for i in 31..=40 {
+                ptr_tbl[i * 2] = d_qsa_src.device_ptr();
+                ptr_tbl[i * 2 + 1] = d_qsa_dst.device_ptr();
+            }
+            let d_ptr_tbl = ctx.alloc_from_slice(&ptr_tbl).unwrap();
+            q4.commit_all_rings(&stream, d_ptr_tbl.device_ptr(), 0, 5, 0, 4).unwrap();
         }
         stream.synchronize().unwrap();
     }
 
-    println!("ci_racecheck_qwen4_phase4_all_kernels: ALL 40 Phase-4 + Phase-4B kernels PASSED!");
+    println!("ci_racecheck_qwen4_phase4_all_kernels: ALL 44 Phase-4 + Wave-3 kernels PASSED!");
 }
 
 /// Exact-enumeration TVD proof (< 1e-12) + 64/64 bit-exact GPU-vs-CPU sampler seeds at V=248,320!
@@ -1379,6 +1484,7 @@ fn test_phase4_profile_verify_and_draft() {
     e1.synchronize().unwrap();
     let df_ms = e0.elapsed_ms(&e1).unwrap() / 50.0;
     println!("DFlash2 B=8 graphed draft (hot=32K, ctx=1024): {df_ms:.3} ms/round");
+    df.debug_profile_draft_kernels(&engine).unwrap();
 
     // Measure individual W=8 target kernel timings x layer count!
     engine.debug_profile_verify_w8_kernels(4096).unwrap();
@@ -1528,8 +1634,8 @@ fn test_phase4_exhaustive_rollback_and_width_parity() {
         println!("Canonical Width Parity W=1 == W={w}: 256/256 BIT-EXACT PASS!");
     }
 
-    // 3. DFlash 2 (Hot-Vocab 32K / 64K / 248K) 256-token Greedy Parity + Hot-Vocab A/B!
-    for &hv in &[32_768usize, 65_536usize, 248_320usize] {
+    // 3. DFlash 2 (Hot-Vocab 32K / 48K / 64K / 248K) 256-token Greedy Parity + Hot-Vocab A/B!
+    for &hv in &[32_768usize, 49_152usize, 65_536usize, 248_320usize] {
         let mut df_cfg = Qwen4DFlash2Config::default_for(dflash2_dir());
         df_cfg.hot_vocab_size = hv;
         let mut df = Qwen4DFlash2Drafter::load(&engine, df_cfg).unwrap();

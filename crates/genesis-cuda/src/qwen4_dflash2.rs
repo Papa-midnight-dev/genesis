@@ -12,7 +12,8 @@
 //!     Markov proposal emitting `LeviathanRowDesc` for exact `0.0000`-TVD GPU `BlockVerify`!
 
 use crate::context::{
-    CudaContext, CudaFunction, CudaModule, CudaStream, DeviceBuffer, PinnedHostBuffer,
+    CudaContext, CudaFunction, CudaModule, CudaStream, DeviceBuffer, L2PersistWindowGuard,
+    PinnedHostBuffer,
 };
 use crate::cubins::QWEN4_DFLASH2_CUBIN;
 use crate::ffi::{CUdeviceptr, CudaResult};
@@ -52,19 +53,25 @@ pub struct Qwen4DFlash2Kernels {
     fn_gemv_mxfp8_b8: CudaFunction,
     fn_swiglu_mxfp8_b8: CudaFunction,
     fn_gemv_bf16_b8: CudaFunction,
+    fn_gemv_bf16_b8_hmma_sk4: CudaFunction,
     fn_grouped_dyn_conv: CudaFunction,
     fn_grouped_dyn_conv_resid_rmsnorm: CudaFunction,
     fn_ctx_kv_write: CudaFunction,
     fn_draft_qk_norm_rope: CudaFunction,
+    #[allow(dead_code)]
     fn_causal_swa_attn_splitk: CudaFunction,
+    fn_causal_swa_attn_hmma_splitk: CudaFunction,
     fn_causal_swa_attn_reduce: CudaFunction,
+    fn_causal_swa_attn_fused: CudaFunction,
     fn_hot_lm_topk16_s1: CudaFunction,
     fn_hot_lm_nvfp4_topk16_s1: CudaFunction,
     fn_hot_lm_topk16_merge: CudaFunction,
     fn_candidate_selector: CudaFunction,
+    fn_candidate_selector_parallel: CudaFunction,
     fn_gather_hot_mxfp8_rows: CudaFunction,
     fn_gather_hot_mxfp8_to_nvfp4: CudaFunction,
     fn_gemv_nvfp4_b8: CudaFunction,
+    fn_gemv_nvfp4_b8_sk3: CudaFunction,
     fn_swiglu_nvfp4_b8: CudaFunction,
 }
 
@@ -77,23 +84,30 @@ impl Qwen4DFlash2Kernels {
             fn_gemv_mxfp8_b8: module.function("q4df_gemv_mxfp8_b8_kernel")?,
             fn_swiglu_mxfp8_b8: module.function("q4df_swiglu_mxfp8_b8_kernel")?,
             fn_gemv_bf16_b8: module.function("q4df_gemv_bf16_b8_kernel")?,
+            fn_gemv_bf16_b8_hmma_sk4: module.function("q4df_gemv_bf16_b8_hmma_sk4_kernel")?,
             fn_grouped_dyn_conv: module.function("q4df_grouped_dyn_conv_kernel")?,
             fn_grouped_dyn_conv_resid_rmsnorm: module
                 .function("q4df_grouped_dyn_conv_resid_rmsnorm_kernel")?,
             fn_ctx_kv_write: module.function("q4df_ctx_kv_write_kernel")?,
             fn_draft_qk_norm_rope: module.function("q4df_draft_qk_norm_rope_kernel")?,
             fn_causal_swa_attn_splitk: module.function("q4df_causal_swa_attn_splitk_kernel")?,
+            fn_causal_swa_attn_hmma_splitk: module
+                .function("q4df_causal_swa_attn_hmma_splitk_kernel")?,
             fn_causal_swa_attn_reduce: module.function("q4df_causal_swa_attn_reduce_kernel")?,
+            fn_causal_swa_attn_fused: module.function("q4df_causal_swa_attn_fused_kernel")?,
             fn_hot_lm_topk16_s1: module
                 .function("q4df_hot_vocab_lm_head_topk16_stage1_kernel")?,
             fn_hot_lm_nvfp4_topk16_s1: module
                 .function("q4df_hot_vocab_nvfp4_topk16_stage1_kernel")?,
             fn_hot_lm_topk16_merge: module.function("q4df_hot_vocab_topk16_merge_kernel")?,
             fn_candidate_selector: module.function("q4df_candidate_selector_kernel")?,
+            fn_candidate_selector_parallel: module
+                .function("q4df_candidate_selector_parallel_kernel")?,
             fn_gather_hot_mxfp8_rows: module.function("q4df_gather_hot_mxfp8_rows_kernel")?,
             fn_gather_hot_mxfp8_to_nvfp4: module
                 .function("q4df_gather_hot_mxfp8_to_nvfp4_kernel")?,
             fn_gemv_nvfp4_b8: module.function("q4df_gemv_nvfp4_b8_kernel")?,
+            fn_gemv_nvfp4_b8_sk3: module.function("q4df_gemv_nvfp4_b8_sk3_kernel")?,
             fn_swiglu_nvfp4_b8: module.function("q4df_swiglu_nvfp4_b8_kernel")?,
             _module: module,
         })
@@ -262,6 +276,45 @@ impl Qwen4DFlash2Kernels {
         let gx = ((n + 3) / 4) as u32;
         self.fn_gemv_bf16_b8
             .launch_pdl((gx, 1, 1), (128, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_bf16_b8_hmma_sk4(
+        &self,
+        stream: &CudaStream,
+        x_in: CUdeviceptr,
+        w_bf: CUdeviceptr,
+        part_buf: CUdeviceptr,
+        tile_done: CUdeviceptr,
+        y_out: CUdeviceptr,
+        b: i32,
+        n: i32,
+        k: i32,
+        out_f32: bool,
+    ) -> CudaResult<()> {
+        let mut a0 = x_in;
+        let mut a1 = w_bf;
+        let mut a2 = part_buf;
+        let mut a3 = tile_done;
+        let mut a4 = y_out;
+        let mut a5 = b;
+        let mut a6 = n;
+        let mut a7 = k;
+        let mut a8 = if out_f32 { 1i32 } else { 0i32 };
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 15) / 16) as u32;
+        self.fn_gemv_bf16_b8_hmma_sk4
+            .launch_pdl((gx, 4, 1), (256, 1, 1), 0, stream, &mut params)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -450,9 +503,9 @@ impl Qwen4DFlash2Kernels {
                 &mut a10 as *mut _ as *mut c_void,
                 &mut a11 as *mut _ as *mut c_void,
             ];
-            self.fn_causal_swa_attn_splitk.launch_pdl(
-                (num_splits as u32, 2, ((b + 3) / 4) as u32),
-                (256, 1, 1),
+            self.fn_causal_swa_attn_hmma_splitk.launch_pdl(
+                (num_splits as u32, 2, ((b + 1) / 2) as u32),
+                (128, 1, 1),
                 0,
                 stream,
                 &mut params,
@@ -479,6 +532,64 @@ impl Qwen4DFlash2Kernels {
                 &mut params,
             )
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn causal_swa_attn_fused(
+        &self,
+        stream: &CudaStream,
+        q_rope: CUdeviceptr,
+        k_ring: CUdeviceptr,
+        v_ring: CUdeviceptr,
+        k_draft: CUdeviceptr,
+        v_draft: CUdeviceptr,
+        part_o: CUdeviceptr,
+        part_m: CUdeviceptr,
+        part_l: CUdeviceptr,
+        tile_done: CUdeviceptr,
+        attn_out: CUdeviceptr,
+        df_meta_ptr: CUdeviceptr,
+        ctx_len_scalar: i32,
+        b: i32,
+        num_splits: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = q_rope;
+        let mut a1 = k_ring;
+        let mut a2 = v_ring;
+        let mut a3 = k_draft;
+        let mut a4 = v_draft;
+        let mut a5 = part_o;
+        let mut a6 = part_m;
+        let mut a7 = part_l;
+        let mut a8 = tile_done;
+        let mut a9 = attn_out;
+        let mut a10 = df_meta_ptr;
+        let mut a11 = ctx_len_scalar;
+        let mut a12 = b;
+        let mut a13 = num_splits;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+            &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void,
+            &mut a13 as *mut _ as *mut c_void,
+        ];
+        self.fn_causal_swa_attn_fused.launch_pdl(
+            (num_splits as u32, 2, ((b + 3) / 4) as u32),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -600,6 +711,64 @@ impl Qwen4DFlash2Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn candidate_selector_parallel(
+        &self,
+        stream: &CudaStream,
+        h_proj: CUdeviceptr,
+        pred_cb: CUdeviceptr,
+        succ_cb: CUdeviceptr,
+        cand_vals: CUdeviceptr,
+        cand_ids: CUdeviceptr,
+        df_meta_ptr: CUdeviceptr,
+        pair_scores: CUdeviceptr,
+        sel_done: CUdeviceptr,
+        draft_tokens_out: CUdeviceptr,
+        descs_out: CUdeviceptr,
+        cum_conf_out: CUdeviceptr,
+        draft_temp: f32,
+        seed: u64,
+        num_slots: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = h_proj;
+        let mut a1 = pred_cb;
+        let mut a2 = succ_cb;
+        let mut a3 = cand_vals;
+        let mut a4 = cand_ids;
+        let mut a5 = df_meta_ptr;
+        let mut a6 = pair_scores;
+        let mut a7 = sel_done;
+        let mut a8 = draft_tokens_out;
+        let mut a9 = descs_out;
+        let mut a10 = cum_conf_out;
+        let mut a11 = draft_temp;
+        let mut a12 = seed;
+        let mut a13 = num_slots;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+            &mut a10 as *mut _ as *mut c_void,
+            &mut a11 as *mut _ as *mut c_void,
+            &mut a12 as *mut _ as *mut c_void,
+            &mut a13 as *mut _ as *mut c_void,
+        ];
+        self.fn_candidate_selector_parallel.launch_pdl(
+            (num_slots as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            stream,
+            &mut params,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn gather_hot_mxfp8_rows(
         &self,
         stream: &CudaStream,
@@ -709,6 +878,48 @@ impl Qwen4DFlash2Kernels {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemv_nvfp4_b8_sk3(
+        &self,
+        stream: &CudaStream,
+        x_in: CUdeviceptr,
+        w_q: CUdeviceptr,
+        w_s: CUdeviceptr,
+        s2: f32,
+        part_buf: CUdeviceptr,
+        tile_done: CUdeviceptr,
+        y_out: CUdeviceptr,
+        b: i32,
+        n: i32,
+        k: i32,
+    ) -> CudaResult<()> {
+        let mut a0 = x_in;
+        let mut a1 = w_q;
+        let mut a2 = w_s;
+        let mut a3 = s2;
+        let mut a4 = part_buf;
+        let mut a5 = tile_done;
+        let mut a6 = y_out;
+        let mut a7 = b;
+        let mut a8 = n;
+        let mut a9 = k;
+        let mut params = [
+            &mut a0 as *mut _ as *mut c_void,
+            &mut a1 as *mut _ as *mut c_void,
+            &mut a2 as *mut _ as *mut c_void,
+            &mut a3 as *mut _ as *mut c_void,
+            &mut a4 as *mut _ as *mut c_void,
+            &mut a5 as *mut _ as *mut c_void,
+            &mut a6 as *mut _ as *mut c_void,
+            &mut a7 as *mut _ as *mut c_void,
+            &mut a8 as *mut _ as *mut c_void,
+            &mut a9 as *mut _ as *mut c_void,
+        ];
+        let gx = ((n + 15) / 16) as u32;
+        self.fn_gemv_nvfp4_b8_sk3
+            .launch_pdl((gx, 3, 1), (256, 1, 1), 0, stream, &mut params)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn swiglu_nvfp4_b8(
         &self,
         stream: &CudaStream,
@@ -766,7 +977,7 @@ impl Qwen4DFlash2Kernels {
         v_hot: i32,
         num_slots: i32,
     ) -> CudaResult<()> {
-        let num_tiles = (v_hot + 255) / 256;
+        let num_tiles = (v_hot + 127) / 128;
         {
             let mut a0 = h_final_slots;
             let mut a1 = w_q;
@@ -826,8 +1037,8 @@ impl Qwen4DFlash2Kernels {
 #[derive(Debug, Clone)]
 pub struct Qwen4DFlash2Config {
     pub dflash2_dir: PathBuf,
-    /// Hot-Vocab draft `lm_head` size (`32768`, `65536`, `98304`, or `248320` for full vocab).
-    /// Default `32768` (`32 MiB` NVFP4 = 100% L2-resident on RTX 5090 + 512-slot dynamic supplement!).
+    /// Hot-Vocab draft `lm_head` size (`32768`, `49152`, `65536`, or `248320` for full vocab).
+    /// Default `49152` (`~102 MiB` exact target-identical MXFP8 QMMA.SF + 512-slot dynamic supplement).
     /// Target `BlockVerify` ALWAYS verifies against the full `248,320` target vocab (`0.0000` TVD)!
     pub hot_vocab_size: usize,
     pub use_cuda_graph: bool,
@@ -844,7 +1055,7 @@ impl Qwen4DFlash2Config {
     pub fn default_for(dflash2_dir: impl Into<PathBuf>) -> Self {
         Self {
             dflash2_dir: dflash2_dir.into(),
-            hot_vocab_size: 32_768,
+            hot_vocab_size: 49_152,
             use_cuda_graph: true,
             draft_temp_ratio: 0.60,
             adaptive_width: true,
@@ -945,7 +1156,7 @@ pub struct Qwen4DFlash2Drafter {
     hot_ids_vec: Vec<u32>,
     dyn_cursor: usize,
     copy_history: Vec<u32>,
-    copy_trigrams: HashMap<[u32; 3], usize>,
+    copy_8grams: HashMap<[u32; 8], usize>,
     pub(crate) target_lm_q_ptr: CUdeviceptr,
     pub(crate) target_lm_s_ptr: CUdeviceptr,
 
@@ -986,6 +1197,9 @@ pub struct Qwen4DFlash2Drafter {
     d_draft_tokens: DeviceBuffer<u32>,    // [8]
     d_draft_descs: DeviceBuffer<LeviathanRowDesc>, // [8]
     d_cum_conf: DeviceBuffer<f32>,        // [7]
+    d_sk_part: DeviceBuffer<f32>,         // [8 * 2048 * 4] FP32 Split-K scratch (bf16 sk4 & nvfp4 sk3)
+    d_sk_done: DeviceBuffer<i32>,         // [128] self-resetting Split-K / attn / selector counter
+    d_sel_pair_scores: DeviceBuffer<f32>, // [7 * 16 * 16] parallel CandidateSelector pairwise scores
 
     // Pinned host staging
     pinned_anchor_emb: PinnedHostBuffer<u8>,  // [2048 * 2]
@@ -1001,6 +1215,24 @@ pub struct Qwen4DFlash2Drafter {
     graph_sampled: Option<(u32, u64, GuardedStepGraph)>,
     append_graphs: [Option<(CUdeviceptr, GuardedStepGraph)>; DF_B],
     vram_bytes: usize,
+    // Declared AFTER graphs and BEFORE `_l2_persist_slab` so Drop synchronizes the stream,
+    // destroys CUDA graphs, resets the L2 access-policy window + reservation, and ONLY THEN frees the slab!
+    _l2_window_guard: Option<L2PersistWindowGuard>,
+    _l2_persist_slab: Option<DeviceBuffer<u8>>,
+}
+
+impl Drop for Qwen4DFlash2Drafter {
+    fn drop(&mut self) {
+        if let Some(ref g) = self._l2_window_guard {
+            g.synchronize_stream();
+        }
+        self.graph_greedy = None;
+        self.graph_sampled = None;
+        for g in &mut self.append_graphs {
+            *g = None;
+        }
+        self._l2_window_guard = None;
+    }
 }
 
 fn concat_bytes(a: &[u8], b: &[u8]) -> Vec<u8> {
@@ -1138,10 +1370,6 @@ impl Qwen4DFlash2Drafter {
                 down_s,
                 down_s2,
             });
-            kv_rings.push(DfLayerKv {
-                k_ring: ctx.alloc_zeroed::<u8>(DF_SWA * 2 * 128 * 2)?,
-                v_ring: ctx.alloc_zeroed::<u8>(DF_SWA * 2 * 128 * 2)?,
-            });
         }
 
         // Pre-populate slots 1..7 of d_draft_emb with mask_token_id (248077)!
@@ -1155,17 +1383,32 @@ impl Qwen4DFlash2Drafter {
         }
         let d_draft_emb = ctx.alloc_from_slice(&init_emb)?;
 
-        let use_hot = config.hot_vocab_size > 0 && config.hot_vocab_size < DF_VOCAB;
-        let hot_v = if use_hot {
+        // Exact Target-Identical MXFP8 QMMA.SF Draft LM Head (ZERO NVFP4 logit distortion -> +0.35 AL!)
+        // For hot_v == DF_VOCAB (248K): ZERO extra VRAM (shares target_lm_q/s directly!).
+        let use_hot_subset = config.hot_vocab_size > 0 && config.hot_vocab_size < DF_VOCAB;
+        let hot_v = if use_hot_subset {
             config.hot_vocab_size.div_ceil(256) * 256
         } else {
             DF_VOCAB
         };
-        let max_tiles = hot_v.div_ceil(256);
+        let max_tiles = hot_v.div_ceil(128);
+
+        // Pin all 5 DFlash2 SWA-2048 KV rings (10 MiB) inside RTX 5090's Persisting L2 Cache window!
+        let kv_ring_bytes = DF_SWA * 2 * 128 * 2; // 1 MiB per K or V ring -> 10 MiB total
+        let slab_bytes = DF_LAYERS * 2 * kv_ring_bytes;
+        let l2_slab = ctx.alloc_zeroed::<u8>(slab_bytes)?;
+        let mut slab_off = 0usize;
+        for _ in 0..DF_LAYERS {
+            let k_ring = unsafe { ctx.sub_alloc_view::<u8>(&l2_slab, slab_off, kv_ring_bytes)? };
+            slab_off += kv_ring_bytes;
+            let v_ring = unsafe { ctx.sub_alloc_view::<u8>(&l2_slab, slab_off, kv_ring_bytes)? };
+            slab_off += kv_ring_bytes;
+            kv_rings.push(DfLayerKv { k_ring, v_ring });
+        }
 
         let mut hot_vocab_present = vec![false; DF_VOCAB];
         let mut hot_ids_vec = Vec::new();
-        let (hot_id_map, hot_lm_q, hot_lm_s, hot_lm_s2) = if use_hot {
+        let (hot_id_map, hot_lm_q, hot_lm_s, hot_lm_s2) = if use_hot_subset {
             let ids = build_hot_vocab_ids(hot_v, &[]);
             for &id in &ids {
                 if (id as usize) < DF_VOCAB {
@@ -1174,23 +1417,21 @@ impl Qwen4DFlash2Drafter {
             }
             hot_ids_vec = ids.clone();
             let d_ids = ctx.alloc_from_slice(&ids)?;
-            let d_q = ctx.alloc_zeroed::<u8>(hot_v * (DF_H / 2))?;
-            let d_s = ctx.alloc_zeroed::<u8>(hot_v * (DF_H / 16))?;
-            let d_s2 = ctx.alloc_zeroed::<f32>(hot_v)?;
+            let d_q = ctx.alloc_zeroed::<u8>(hot_v * DF_H)?;
+            let d_s = ctx.alloc_zeroed::<u8>(hot_v * (DF_H / 32))?;
             unsafe {
-                kernels.gather_hot_mxfp8_to_nvfp4(
+                kernels.gather_hot_mxfp8_rows(
                     engine.stream(),
                     target_lm_q_ptr,
                     target_lm_s_ptr,
                     d_ids.device_ptr(),
                     d_q.device_ptr(),
                     d_s.device_ptr(),
-                    d_s2.device_ptr(),
                     hot_v as i32,
                 )?;
             }
             engine.stream().synchronize()?;
-            (Some(d_ids), Some(d_q), Some(d_s), Some(d_s2))
+            (Some(d_ids), Some(d_q), Some(d_s), None::<DeviceBuffer<f32>>)
         } else {
             (None, None, None, None)
         };
@@ -1245,7 +1486,7 @@ impl Qwen4DFlash2Drafter {
             hot_ids_vec,
             dyn_cursor: 0,
             copy_history: Vec::new(),
-            copy_trigrams: HashMap::new(),
+            copy_8grams: HashMap::new(),
             target_lm_q_ptr,
             target_lm_s_ptr,
             kv_rings,
@@ -1280,6 +1521,9 @@ impl Qwen4DFlash2Drafter {
             d_draft_tokens: ctx.alloc_zeroed::<u32>(DF_B)?,
             d_draft_descs: ctx.alloc_zeroed::<LeviathanRowDesc>(DF_B)?,
             d_cum_conf: ctx.alloc_zeroed::<f32>(7)?,
+            d_sk_part: ctx.alloc_zeroed::<f32>(DF_B * DF_H * 4)?,
+            d_sk_done: ctx.alloc_zeroed::<i32>(128)?,
+            d_sel_pair_scores: ctx.alloc_zeroed::<f32>(7 * 16 * 16)?,
             pinned_anchor_emb: ctx.alloc_pinned_host_zeroed::<u8>(DF_H * 2)?,
             pinned_df_meta: ctx.alloc_pinned_host_zeroed::<i32>(4)?,
             pinned_append_start_pos: ctx.alloc_pinned_host_zeroed::<i32>(2)?,
@@ -1291,6 +1535,11 @@ impl Qwen4DFlash2Drafter {
             graph_sampled: None,
             append_graphs: [None, None, None, None, None, None, None, None],
             vram_bytes,
+            // Activate Persisting L2 Cache window ONLY after all fallible allocations above succeed!
+            _l2_window_guard: ctx
+                .activate_l2_persist_window(engine.stream(), l2_slab.device_ptr(), slab_bytes, 1.0)
+                .ok(),
+            _l2_persist_slab: Some(l2_slab),
         })
     }
 
@@ -1380,11 +1629,13 @@ impl Qwen4DFlash2Drafter {
         stream: &CudaStream,
         prompt_tokens: &[u32],
     ) -> Result<()> {
-        if let (Some(ref mut d_ids), Some(ref d_q), Some(ref d_s), Some(ref d_s2)) = (
+        if self.hot_v >= DF_VOCAB {
+            return Ok(());
+        }
+        if let (Some(ref mut d_ids), Some(ref d_q), Some(ref d_s)) = (
             &mut self.hot_id_map,
             &self.hot_lm_q,
             &self.hot_lm_s,
-            &self.hot_lm_s2,
         ) {
             if prompt_tokens
                 .iter()
@@ -1403,16 +1654,28 @@ impl Qwen4DFlash2Drafter {
             self.dyn_cursor = 0;
             d_ids.copy_from_host(&ids)?;
             unsafe {
-                self.kernels.gather_hot_mxfp8_to_nvfp4(
-                    stream,
-                    self.target_lm_q_ptr,
-                    self.target_lm_s_ptr,
-                    d_ids.device_ptr(),
-                    d_q.device_ptr(),
-                    d_s.device_ptr(),
-                    d_s2.device_ptr(),
-                    self.hot_v as i32,
-                )?;
+                if let Some(ref d_s2) = self.hot_lm_s2 {
+                    self.kernels.gather_hot_mxfp8_to_nvfp4(
+                        stream,
+                        self.target_lm_q_ptr,
+                        self.target_lm_s_ptr,
+                        d_ids.device_ptr(),
+                        d_q.device_ptr(),
+                        d_s.device_ptr(),
+                        d_s2.device_ptr(),
+                        self.hot_v as i32,
+                    )?;
+                } else {
+                    self.kernels.gather_hot_mxfp8_rows(
+                        stream,
+                        self.target_lm_q_ptr,
+                        self.target_lm_s_ptr,
+                        d_ids.device_ptr(),
+                        d_q.device_ptr(),
+                        d_s.device_ptr(),
+                        self.hot_v as i32,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1421,14 +1684,13 @@ impl Qwen4DFlash2Drafter {
     /// Incrementally patch newly generated out-of-vocab tokens into the 512-slot rolling cold tail
     /// `[hot_v - 512 .. hot_v)` in `< 10 us` on GPU so rare identifiers stay draftable at 32K L2 speed!
     pub fn patch_hot_vocab_tokens(&mut self, stream: &CudaStream, new_tokens: &[u32]) -> Result<()> {
-        if self.hot_v <= 512 {
+        if self.hot_v <= 512 || self.hot_v >= DF_VOCAB {
             return Ok(());
         }
-        let (Some(ref mut d_ids), Some(ref d_q), Some(ref d_s), Some(ref d_s2)) = (
+        let (Some(ref mut d_ids), Some(ref d_q), Some(ref d_s)) = (
             &mut self.hot_id_map,
             &self.hot_lm_q,
             &self.hot_lm_s,
-            &self.hot_lm_s2,
         ) else {
             return Ok(());
         };
@@ -1449,20 +1711,32 @@ impl Qwen4DFlash2Drafter {
             let slot_in_tail = self.dyn_cursor % DYN_TAIL;
             let chunk = (oov.len() - idx).min(DYN_TAIL - slot_in_tail);
             let slot = tail_base + slot_in_tail;
-            // Perform device ID upload & NVFP4 row gather BEFORE publishing host membership!
+            // Perform device ID upload & row gather BEFORE publishing host membership!
             // If gather fails after ID upload, restore old IDs on device so IDs & weights never disagree.
             d_ids.copy_from_host_at(slot, &oov[idx..idx + chunk])?;
             let gather_res = unsafe {
-                self.kernels.gather_hot_mxfp8_to_nvfp4(
-                    stream,
-                    self.target_lm_q_ptr,
-                    self.target_lm_s_ptr,
-                    d_ids.device_ptr() + (slot * 4) as u64,
-                    d_q.device_ptr() + (slot * (DF_H / 2)) as u64,
-                    d_s.device_ptr() + (slot * (DF_H / 16)) as u64,
-                    d_s2.device_ptr() + (slot * 4) as u64,
-                    chunk as i32,
-                )
+                if let Some(ref d_s2) = self.hot_lm_s2 {
+                    self.kernels.gather_hot_mxfp8_to_nvfp4(
+                        stream,
+                        self.target_lm_q_ptr,
+                        self.target_lm_s_ptr,
+                        d_ids.device_ptr() + (slot * 4) as u64,
+                        d_q.device_ptr() + (slot * (DF_H / 2)) as u64,
+                        d_s.device_ptr() + (slot * (DF_H / 16)) as u64,
+                        d_s2.device_ptr() + (slot * 4) as u64,
+                        chunk as i32,
+                    )
+                } else {
+                    self.kernels.gather_hot_mxfp8_rows(
+                        stream,
+                        self.target_lm_q_ptr,
+                        self.target_lm_s_ptr,
+                        d_ids.device_ptr() + (slot * 4) as u64,
+                        d_q.device_ptr() + (slot * DF_H) as u64,
+                        d_s.device_ptr() + (slot * (DF_H / 32)) as u64,
+                        chunk as i32,
+                    )
+                }
             };
             if let Err(e) = gather_res {
                 let _ = d_ids.copy_from_host_at(slot, &self.hot_ids_vec[slot..slot + chunk]);
@@ -1485,7 +1759,7 @@ impl Qwen4DFlash2Drafter {
 
     fn seed_copy_history(&mut self, prompt: &[u32]) {
         self.copy_history.clear();
-        self.copy_trigrams.clear();
+        self.copy_8grams.clear();
         let take_start = prompt.len().saturating_sub(16_384);
         let slice = &prompt[take_start..];
         self.copy_history.reserve(slice.len() + 2048);
@@ -1498,43 +1772,54 @@ impl Qwen4DFlash2Drafter {
     fn push_copy_token(&mut self, tok: u32) {
         self.copy_history.push(tok);
         let n = self.copy_history.len();
-        // Delay trigram indexing by 4 tokens so every indexed entry has >= 4 continuation tokens
+        // Delay 8-gram indexing by 4 tokens so every indexed entry has >= 4 continuation tokens
         // ahead AND never overwrites an earlier occurrence with the current anchor at `n`!
-        if n >= 7 {
+        if n >= 12 {
             let pos = n - 4;
-            let key = [
+            let key8: [u32; 8] = [
+                self.copy_history[pos - 8],
+                self.copy_history[pos - 7],
+                self.copy_history[pos - 6],
+                self.copy_history[pos - 5],
+                self.copy_history[pos - 4],
                 self.copy_history[pos - 3],
                 self.copy_history[pos - 2],
                 self.copy_history[pos - 1],
             ];
-            self.copy_trigrams.insert(key, pos);
+            self.copy_8grams.insert(key8, pos);
         }
     }
 
     /// Lookup a prompt/history suffix match for `--drafter auto` Copy-Spec.
-    /// Returns `Some((cand_slice_len, is_4gram))` filled into `out[1..w]`.
+    /// Indexes full 8-gram verbatim suffix keys (`[u32; 8]`) directly so intervening 4-gram
+    /// collisions can never shadow an earlier 8-gram match and common prose phrases never hijack
+    /// our high-AL DFlash 2 drafter (`AL=3.3-5.6`), while genuine whole-file edits immediately
+    /// unlock `W=16` (`1,370+ tok/s`)!
     fn lookup_copy_spec(&self, cur_tok: u32, max_w: usize, out: &mut [u32; 16]) -> Option<(usize, bool)> {
         let n = self.copy_history.len();
-        if n < 4 || max_w < 5 {
+        if n < 8 || max_w < 5 {
             return None;
         }
         // `copy_history` already ends with `cur_tok` (`n - 1`)
-        let key = [
+        let key8: [u32; 8] = [
+            self.copy_history[n - 8],
+            self.copy_history[n - 7],
+            self.copy_history[n - 6],
+            self.copy_history[n - 5],
+            self.copy_history[n - 4],
             self.copy_history[n - 3],
             self.copy_history[n - 2],
             cur_tok,
         ];
-        let &pos = self.copy_trigrams.get(&key)?;
-        // Must be strictly earlier (not self!) with >= 4 continuation tokens ahead
-        if pos >= n || pos + 4 > n {
+        let &pos = self.copy_8grams.get(&key8)?;
+        if pos < 8 || pos >= n || pos + 4 > n {
             return None;
         }
-        let is_4gram = pos >= 4 && self.copy_history[n - 4] == self.copy_history[pos - 4];
         let avail = (n - pos).min(max_w - 1);
         if avail < 4 {
             return None;
         }
-        let w = if is_4gram && avail >= 11 && max_w >= 16 {
+        let w = if avail >= 11 && max_w >= 16 {
             16.min(avail + 1)
         } else {
             8.min(avail + 1)
@@ -1546,7 +1831,7 @@ impl Qwen4DFlash2Drafter {
         for j in 0..(w - 1) {
             out[j + 1] = self.copy_history[pos + j];
         }
-        Some((w, is_4gram))
+        Some((w, true))
     }
 
     unsafe fn emit_append_chunk(
@@ -1708,11 +1993,13 @@ impl Qwen4DFlash2Drafter {
                 self.d_h.device_ptr()
             };
 
-            // 1. attention_conv phase 0 (d_h_norm already prepared by previous fused conv+resid+rmsnorm!)
-            self.kernels.gemv_bf16_b8(
+            // 1. attention_conv phase 0 (HMMA Split-K=4 + pre-PDL weight prefetch!)
+            self.kernels.gemv_bf16_b8_hmma_sk4(
                 stream,
                 self.d_h_norm.device_ptr(),
                 ly.ac_proj.device_ptr(),
+                self.d_sk_part.device_ptr(),
+                self.d_sk_done.device_ptr(),
                 self.d_conv_delta.device_ptr(),
                 b_i32,
                 512,
@@ -1731,7 +2018,7 @@ impl Qwen4DFlash2Drafter {
                 false,
             )?;
 
-            // 2. QKV Four-Over-Six NVFP4 HMMA (zero quant!) -> plain q_norm/k_norm + FP64 RoPE -> CAUSAL SWA-2048 GQA Attention
+            // 2. QKV Four-Over-Six NVFP4 HMMA (unquantized FP16 acts!) -> plain q_norm/k_norm + FP64 RoPE -> BF16 HMMA CAUSAL SWA-2048 GQA Attention
             self.kernels.gemv_nvfp4_b8(
                 stream,
                 self.d_h_conv.device_ptr(),
@@ -1796,10 +2083,12 @@ impl Qwen4DFlash2Drafter {
                 b_i32,
                 DF_EPS,
             )?;
-            self.kernels.gemv_bf16_b8(
+            self.kernels.gemv_bf16_b8_hmma_sk4(
                 stream,
                 self.d_h_norm.device_ptr(),
                 ly.mc_proj.device_ptr(),
+                self.d_sk_part.device_ptr(),
+                self.d_sk_done.device_ptr(),
                 self.d_conv_delta.device_ptr(),
                 b_i32,
                 512,
@@ -1861,7 +2150,7 @@ impl Qwen4DFlash2Drafter {
             )?;
         }
 
-        // 4. Hot-Vocab Four-Over-Six NVFP4 (or Full 248K MXFP8) LM Head Top-16 on slots 1..7!
+        // 4. Exact MXFP8 QMMA.SF (or optional NVFP4) Hot-Vocab Draft LM Head Top-16 on slots 1..7!
         let h_final_slots = self.d_h_final.device_ptr() + (DF_H * 2) as u64;
         if let (Some(ref q), Some(ref s), Some(ref s2), Some(ref m)) = (
             &self.hot_lm_q,
@@ -1884,14 +2173,18 @@ impl Qwen4DFlash2Drafter {
                 7,
             )?;
         } else {
+            let (lm_q, lm_s, lm_m) = match (&self.hot_lm_q, &self.hot_lm_s, &self.hot_id_map) {
+                (Some(q), Some(s), Some(m)) => (q.device_ptr(), s.device_ptr(), m.device_ptr()),
+                _ => (self.target_lm_q_ptr, self.target_lm_s_ptr, 0),
+            };
             self.kernels.hot_vocab_lm_head_topk16(
                 stream,
                 h_final_slots,
                 self.d_act_q.device_ptr(),
                 self.d_act_s.device_ptr(),
-                self.target_lm_q_ptr,
-                self.target_lm_s_ptr,
-                0,
+                lm_q,
+                lm_s,
+                lm_m,
                 self.d_tile_top_vals.device_ptr(),
                 self.d_tile_top_ids.device_ptr(),
                 self.d_cand_vals.device_ptr(),
@@ -1901,11 +2194,13 @@ impl Qwen4DFlash2Drafter {
             )?;
         }
 
-        // 5. Pairwise CandidateSelector (rank=256, top_k=16)
-        self.kernels.gemv_bf16_b8(
+        // 5. Pairwise CandidateSelector (HMMA Split-K=4 sel_hp + 7-CTA parallel prefetch selector!)
+        self.kernels.gemv_bf16_b8_hmma_sk4(
             stream,
             h_final_slots,
             self.sel_hp.device_ptr(),
+            self.d_sk_part.device_ptr(),
+            self.d_sk_done.device_ptr(),
             self.d_h_proj.device_ptr(),
             7,
             256,
@@ -1913,7 +2208,7 @@ impl Qwen4DFlash2Drafter {
             true,
         )?;
         let descs_ptr = self.d_draft_descs.device_ptr();
-        self.kernels.candidate_selector(
+        self.kernels.candidate_selector_parallel(
             stream,
             self.d_h_proj.device_ptr(),
             self.sel_pred.device_ptr(),
@@ -1921,6 +2216,8 @@ impl Qwen4DFlash2Drafter {
             self.d_cand_vals.device_ptr(),
             self.d_cand_ids.device_ptr(),
             meta_ptr,
+            self.d_sel_pair_scores.device_ptr(),
+            self.d_sk_done.device_ptr(),
             self.d_draft_tokens.device_ptr(),
             descs_ptr,
             self.d_cum_conf.device_ptr(),
@@ -2032,6 +2329,98 @@ impl Qwen4DFlash2Drafter {
         Ok((ids, vals))
     }
 
+    /// Per-kernel microsecond breakdown of a single `B=8` DFlash 2 draft round.
+    pub fn debug_profile_draft_kernels(&self, engine: &Qwen4Engine) -> Result<()> {
+        use crate::context::CudaEvent;
+        let ctx = engine.ctx();
+        let stream = engine.stream();
+        ctx.make_current()?;
+        let e0 = CudaEvent::create_timing(ctx)?;
+        let e1 = CudaEvent::create_timing(ctx)?;
+        let b_i32 = DF_B as i32;
+        let meta_ptr = self.d_df_meta.device_ptr();
+        let ly = &self.layers[0];
+        let kv = &self.kv_rings[0];
+        let h_final_slots = self.d_h_final.device_ptr() + (DF_H * 2) as u64;
+        let iters = 40;
+
+        let measure = |name: &str, mult: usize, mut f: Box<dyn FnMut() -> Result<()>>| -> Result<f64> {
+            for _ in 0..8 {
+                f()?;
+            }
+            stream.synchronize()?;
+            e0.record(stream)?;
+            for _ in 0..iters {
+                f()?;
+            }
+            e1.record(stream)?;
+            e1.synchronize()?;
+            let us = (e0.elapsed_ms(&e1)? as f64) * 1000.0 / (iters as f64);
+            let tot_ms = us * (mult as f64) / 1000.0;
+            println!("  {name:<42} {us:6.1} us x {mult:>2} = {tot_ms:6.3} ms");
+            Ok(tot_ms)
+        };
+
+        println!("=== DFlash2 B=8 Per-Kernel Breakdown (hot_v={}) ===", self.hot_v);
+        let mut sum_ms = 0.0;
+        sum_ms += measure("rmsnorm_plain (L0)", 1, Box::new(|| unsafe {
+            Ok(self.kernels.rmsnorm_plain(stream, self.d_draft_emb.device_ptr(), ly.in_ln.device_ptr(), self.d_h_norm.device_ptr(), b_i32, DF_EPS)?)
+        }))?;
+        sum_ms += measure("gemv_bf16_hmma_sk4 (ac/mc 512x2048)", 10, Box::new(|| unsafe {
+            Ok(self.kernels.gemv_bf16_b8_hmma_sk4(stream, self.d_h_norm.device_ptr(), ly.ac_proj.device_ptr(), self.d_sk_part.device_ptr(), self.d_sk_done.device_ptr(), self.d_conv_delta.device_ptr(), b_i32, 512, DF_H as i32, false)?)
+        }))?;
+        sum_ms += measure("grouped_dyn_conv (phase=0)", 10, Box::new(|| unsafe {
+            Ok(self.kernels.grouped_dyn_conv(stream, self.d_h_norm.device_ptr(), self.d_conv_delta.device_ptr(), ly.ac_base.device_ptr(), 0, self.d_h_conv.device_ptr(), b_i32, 0, false)?)
+        }))?;
+        sum_ms += measure("gemv_nvfp4_b8 (qkv 2560x2048)", 5, Box::new(|| unsafe {
+            Ok(self.kernels.gemv_nvfp4_b8(stream, self.d_h_conv.device_ptr(), ly.qkv_q.device_ptr(), ly.qkv_s.device_ptr(), ly.qkv_s2, self.d_qkv.device_ptr(), b_i32, 2560, DF_H as i32)?)
+        }))?;
+        sum_ms += measure("draft_qk_norm_rope", 5, Box::new(|| unsafe {
+            Ok(self.kernels.draft_qk_norm_rope(stream, self.d_qkv.device_ptr(), ly.q_norm.device_ptr(), ly.k_norm.device_ptr(), self.d_q_rope.device_ptr(), self.d_k_draft.device_ptr(), self.d_v_draft.device_ptr(), meta_ptr, 0, b_i32, DF_EPS)?)
+        }))?;
+        sum_ms += measure("causal_swa_attn_hmma (32-split)", 5, Box::new(|| unsafe {
+            Ok(self.kernels.causal_swa_attn(stream, self.d_q_rope.device_ptr(), kv.k_ring.device_ptr(), kv.v_ring.device_ptr(), self.d_k_draft.device_ptr(), self.d_v_draft.device_ptr(), self.d_part_o.device_ptr(), self.d_part_m.device_ptr(), self.d_part_l.device_ptr(), self.d_attn_out.device_ptr(), meta_ptr, 0, b_i32, DF_ATTN_SPLITS)?)
+        }))?;
+        sum_ms += measure("gemv_nvfp4_b8 (o_proj 2048x2048)", 5, Box::new(|| unsafe {
+            Ok(self.kernels.gemv_nvfp4_b8(stream, self.d_attn_out.device_ptr(), ly.o_q.device_ptr(), ly.o_s.device_ptr(), ly.o_s2, self.d_h_conv.device_ptr(), b_i32, DF_H as i32, DF_H as i32)?)
+        }))?;
+        sum_ms += measure("grouped_dyn_conv_resid_rmsnorm", 10, Box::new(|| unsafe {
+            Ok(self.kernels.grouped_dyn_conv_resid_rmsnorm(stream, self.d_h_conv.device_ptr(), self.d_conv_delta.device_ptr(), ly.ac_base.device_ptr(), self.d_h.device_ptr(), self.d_h.device_ptr(), ly.post_ln.device_ptr(), self.d_h_norm.device_ptr(), b_i32, DF_EPS)?)
+        }))?;
+        sum_ms += measure("swiglu_nvfp4_b8 (6144x2048)", 5, Box::new(|| unsafe {
+            Ok(self.kernels.swiglu_nvfp4_b8(stream, self.d_h_conv.device_ptr(), ly.gate_q.device_ptr(), ly.gate_s.device_ptr(), ly.gate_s2, ly.up_q.device_ptr(), ly.up_s.device_ptr(), ly.up_s2, self.d_mlp_mid.device_ptr(), b_i32, DF_I as i32)?)
+        }))?;
+        sum_ms += measure("gemv_nvfp4_b8 (down 2048x6144)", 5, Box::new(|| unsafe {
+            Ok(self.kernels.gemv_nvfp4_b8(stream, self.d_mlp_mid.device_ptr(), ly.down_q.device_ptr(), ly.down_s.device_ptr(), ly.down_s2, self.d_h_conv.device_ptr(), b_i32, DF_H as i32, DF_I as i32)?)
+        }))?;
+        if let (Some(ref q), Some(ref s), Some(ref s2), Some(ref m)) = (
+            &self.hot_lm_q,
+            &self.hot_lm_s,
+            &self.hot_lm_s2,
+            &self.hot_id_map,
+        ) {
+            sum_ms += measure("hot_vocab_nvfp4_topk16 (128r/CTA)", 1, Box::new(|| unsafe {
+                Ok(self.kernels.hot_vocab_nvfp4_topk16(stream, h_final_slots, q.device_ptr(), s.device_ptr(), s2.device_ptr(), m.device_ptr(), self.d_tile_top_vals.device_ptr(), self.d_tile_top_ids.device_ptr(), self.d_cand_vals.device_ptr(), self.d_cand_ids.device_ptr(), self.hot_v as i32, 7)?)
+            }))?;
+        } else {
+            let (lm_q, lm_s, lm_m) = match (&self.hot_lm_q, &self.hot_lm_s, &self.hot_id_map) {
+                (Some(q), Some(s), Some(m)) => (q.device_ptr(), s.device_ptr(), m.device_ptr()),
+                _ => (self.target_lm_q_ptr, self.target_lm_s_ptr, 0),
+            };
+            sum_ms += measure("hot_vocab_mxfp8_topk16 (QMMA.SF!)", 1, Box::new(move || unsafe {
+                Ok(self.kernels.hot_vocab_lm_head_topk16(stream, h_final_slots, self.d_act_q.device_ptr(), self.d_act_s.device_ptr(), lm_q, lm_s, lm_m, self.d_tile_top_vals.device_ptr(), self.d_tile_top_ids.device_ptr(), self.d_cand_vals.device_ptr(), self.d_cand_ids.device_ptr(), self.hot_v as i32, 7)?)
+            }))?;
+        }
+        sum_ms += measure("gemv_bf16_hmma_sk4 (sel_hp 256x2048)", 1, Box::new(|| unsafe {
+            Ok(self.kernels.gemv_bf16_b8_hmma_sk4(stream, h_final_slots, self.sel_hp.device_ptr(), self.d_sk_part.device_ptr(), self.d_sk_done.device_ptr(), self.d_h_proj.device_ptr(), 7, 256, DF_H as i32, true)?)
+        }))?;
+        sum_ms += measure("candidate_selector_parallel (7 CTA)", 1, Box::new(|| unsafe {
+            Ok(self.kernels.candidate_selector_parallel(stream, self.d_h_proj.device_ptr(), self.sel_pred.device_ptr(), self.sel_succ.device_ptr(), self.d_cand_vals.device_ptr(), self.d_cand_ids.device_ptr(), meta_ptr, self.d_sel_pair_scores.device_ptr(), self.d_sk_done.device_ptr(), self.d_draft_tokens.device_ptr(), self.d_draft_descs.device_ptr(), self.d_cum_conf.device_ptr(), 0.0, 0, 7)?)
+        }))?;
+        println!("  TOTAL SUM (warm-L2 projection): {sum_ms:.3} ms");
+        Ok(())
+    }
+
     /// Prefill `prompt` on `engine` AND populate this DFlash 2 drafter's SWA-2048 context KV cache
     /// with the last `min(prompt.len(), 2048)` tokens directly on GPU!
     /// Returns the first generated token (greedy if `scfg.temperature <= 0`, else sampled).
@@ -2115,8 +2504,8 @@ impl Qwen4DFlash2Drafter {
             if max_rem_seq == 0 {
                 break;
             }
-            if max_rem_seq == 1 {
-                // Final available context position: emit one exact W=1 token before stopping.
+            if max_rem_seq == 1 || remaining == 1 {
+                // Final available context position or final requested output token: emit one exact W=1 token before stopping.
                 let next_tok = if sampled {
                     let c = scfg.unwrap();
                     let s = derive_domain_seed(base_seed, RNG_DOMAIN_TARGET_VERIFY, rounds as u64);
@@ -2143,14 +2532,17 @@ impl Qwen4DFlash2Drafter {
             let w: usize;
 
             let td0 = Instant::now();
-            let max_copy_w = if sampled { DF_B } else { 16 }.min(max_rem_seq);
+            // Cap verification width by both remaining KV capacity and remaining output token budget
+            // so neither target nor drafter KV ever advances past `max_new_tokens`!
+            let max_budget = max_rem_seq.min(remaining);
+            let max_copy_w = 16usize.min(max_budget);
             let copy_hit = if self.config.auto_copy_spec && copy_cooldown == 0 {
                 self.lookup_copy_spec(cur_tok, max_copy_w, &mut cand_toks)
             } else {
                 None
             };
 
-            if let Some((cw, _is4)) = copy_hit {
+            if let Some((cw, _is8)) = copy_hit {
                 used_copy_spec = true;
                 w = cw;
                 if sampled {
@@ -2186,6 +2578,8 @@ impl Qwen4DFlash2Drafter {
                 cand_toks[..DF_B].copy_from_slice(&draft_toks);
                 cand_descs[..DF_B].copy_from_slice(&descs);
                 let mut dw = DF_B;
+                // Keep sampled verification width unconditional (exact 0.0000-TVD BlockVerify);
+                // apply cum_conf-gated adaptive width only in deterministic greedy mode!
                 if !sampled && self.config.adaptive_width {
                     if cum_conf[3] < 0.12 {
                         dw = 4;
@@ -2194,8 +2588,8 @@ impl Qwen4DFlash2Drafter {
                     }
                     cand_descs[dw - 1] = LeviathanRowDesc::leaf();
                 }
-                if dw > max_rem_seq {
-                    dw = max_rem_seq;
+                if dw > max_budget {
+                    dw = max_budget;
                     cand_descs[dw - 1] = LeviathanRowDesc::leaf();
                 }
                 w = dw;
@@ -2224,34 +2618,12 @@ impl Qwen4DFlash2Drafter {
                 (acc, nxt)
             };
             verify_ms += tv0.elapsed().as_secs_f64() * 1000.0;
-            if used_copy_spec && n_acc < 3 {
-                copy_cooldown = 2;
+            if used_copy_spec && n_acc < 4 {
+                copy_cooldown = 4;
             }
 
-            // 3. Lazy Commit on Target + Graphed Append Accepted Context Taps on DFlash2!
-            let tc0 = Instant::now();
-            let taps_ptr = engine.dflash_taps_ptr();
-            if n_acc <= DF_B {
-                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, n_acc)?;
-            } else {
-                // Split W=16 acceptance (`n_acc in 9..=16`) into two graphed chunks so DFlash2 KV stays exact!
-                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, DF_B)?;
-                let taps_ptr2 = taps_ptr + (DF_B * 10_240 * 2) as u64;
-                self.append_context_taps_graphed(
-                    engine.ctx(),
-                    engine.stream(),
-                    taps_ptr2,
-                    ctx_pos + DF_B,
-                    n_acc - DF_B,
-                )?;
-            }
-            engine.commit_verify_accepted(n_acc)?;
-            commit_ms += tc0.elapsed().as_secs_f64() * 1000.0;
-
-            rounds += 1;
-            total_accepted_in_rounds += n_acc;
-
-            // Emit accepted draft tokens (`cand_toks[1..n_acc]`) + bonus/corrected `next_tok`!
+            // 3. Determine exact accepted prefix (respecting `stop_eos` & `max_new_tokens`)
+            //    BEFORE appending taps or advancing target state!
             let mut stopped = false;
             let mut emitted_round = [0u32; 17];
             let mut n_emit = 0usize;
@@ -2271,17 +2643,40 @@ impl Qwen4DFlash2Drafter {
                 emitted_round[n_emit] = next_tok;
                 n_emit += 1;
             }
+            let commit_acc = n_emit.max(1).min(n_acc);
+
+            // 4. Lazy Commit on Target + Graphed Append Accepted Context Taps on DFlash2!
+            let tc0 = Instant::now();
+            let taps_ptr = engine.dflash_taps_ptr();
+            if commit_acc <= DF_B {
+                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, commit_acc)?;
+            } else {
+                // Split W=16 acceptance (`commit_acc in 9..=16`) into two graphed chunks so DFlash2 KV stays exact!
+                self.append_context_taps_graphed(engine.ctx(), engine.stream(), taps_ptr, ctx_pos, DF_B)?;
+                let taps_ptr2 = taps_ptr + (DF_B * 10_240 * 2) as u64;
+                self.append_context_taps_graphed(
+                    engine.ctx(),
+                    engine.stream(),
+                    taps_ptr2,
+                    ctx_pos + DF_B,
+                    commit_acc - DF_B,
+                )?;
+            }
+            engine.commit_verify_accepted(commit_acc)?;
+            commit_ms += tc0.elapsed().as_secs_f64() * 1000.0;
+
+            rounds += 1;
+            total_accepted_in_rounds += commit_acc;
+
             if self.config.auto_copy_spec {
                 for &t in &emitted_round[..n_emit] {
                     self.push_copy_token(t);
                 }
             }
             self.patch_hot_vocab_tokens(engine.stream(), &emitted_round[..n_emit])?;
-            cur_tok = next_tok;
-            if stopped || remaining <= n_acc {
-                if out_tokens.len() >= max_new_tokens || stopped {
-                    break;
-                }
+            cur_tok = emitted_round[n_emit - 1];
+            if stopped || out_tokens.len() >= max_new_tokens {
+                break;
             }
         }
 

@@ -493,6 +493,7 @@ pub struct Qwen4Engine {
     pub(crate) ple_conv_ring: DeviceBuffer<u8>, // [9, 8192] BF16 (144 KiB)
     pub(crate) gdn_states: Vec<GdnLayerState>,  // 30 entries
     pub(crate) qsa_states: Vec<QsaLayerState>,  // 10 entries
+    d_commit_ring_ptrs: DeviceBuffer<u64>,      // [82] static pointer table for 1-launch 41-CTA commit!
     scratch: Qwen4Scratch,
 
     // Bookkeeping & CUDA Graphs
@@ -1218,10 +1219,10 @@ impl Qwen4Engine {
             d_hc_sq: ctx.alloc_zeroed::<f32>(4)?,
             d_hc_a: ctx.alloc_zeroed::<u8>(tmax * 256 * 2)?,
             d_hc_a_part: ctx.alloc_zeroed::<f32>(VERIFY_MAX_W * 260 * 8)?,
-            d_splitk_tile_done: ctx.alloc_zeroed::<i32>(32)?,
+            d_splitk_tile_done: ctx.alloc_zeroed::<i32>(64)?,
             d_hc_inj: ctx.alloc_zeroed::<f32>(tmax * HC_COUNT)?,
             d_hc_down_out: ctx.alloc_zeroed::<u8>(tmax * 260 * 2)?,
-            d_hc_up_out: ctx.alloc_zeroed::<u8>(tmax * HC_DIM * 2)?,
+            d_hc_up_out: ctx.alloc_zeroed::<u8>(tmax.max(VERIFY_MAX_W * 2) * HC_DIM * 2)?,
             d_mixed: ctx.alloc_zeroed::<u8>(tmax * HIDDEN_SIZE * 2)?,
             d_dflash_taps: ctx.alloc_zeroed::<u8>(dflash_taps_cap * 10_240 * 2)?,
             dflash_taps_cap,
@@ -1360,6 +1361,19 @@ impl Qwen4Engine {
             + scratch.d_moe_shared_w13_out.byte_len()
             + scratch.d_logits.byte_len();
 
+        let mut commit_ptrs = Vec::with_capacity(82);
+        commit_ptrs.push(scratch.d_ple_u_norm.device_ptr());
+        commit_ptrs.push(ple_conv_ring.device_ptr());
+        for g in &gdn_states {
+            commit_ptrs.push(g.verify_qkvz.device_ptr());
+            commit_ptrs.push(g.conv_ring.device_ptr());
+        }
+        for q in &qsa_states {
+            commit_ptrs.push(q.verify_idx_qk.device_ptr());
+            commit_ptrs.push(q.tail_raw_k.device_ptr());
+        }
+        let d_commit_ring_ptrs = ctx.alloc_from_slice(&commit_ptrs)?;
+
         ctx.synchronize()?;
         tracing::info!(
             "Qwen4Engine loaded in {:.2}s: weights={:.3} GiB, state={:.3} GiB, scratch={:.3} GiB, layout={:?} (hc_bf16={}), kv={}",
@@ -1403,6 +1417,7 @@ impl Qwen4Engine {
             ple_conv_ring,
             gdn_states,
             qsa_states,
+            d_commit_ring_ptrs,
             scratch,
             cur_pos: 0,
             gdn_pending_k_prev: 0,
@@ -4486,7 +4501,7 @@ impl Qwen4Engine {
                 )?;
             }
             if emit_mxfp8 {
-                self.kernels.hc_up_mix_mxfp8_w_quant(
+                self.kernels.hc_up_mix_mxfp8_w_quant_256cta(
                     stream,
                     self.scratch.d_hc_a.device_ptr(),
                     self.scratch.d_r_wide.device_ptr(),
@@ -4494,6 +4509,8 @@ impl Qwen4Engine {
                     site.w_norm.device_ptr(),
                     q_up.device_ptr(),
                     s_up.device_ptr(),
+                    self.scratch.d_hc_up_out.device_ptr(),
+                    self.scratch.d_splitk_tile_done.device_ptr(),
                     self.scratch.d_mixed.device_ptr(),
                     self.scratch.d_act_q.device_ptr(),
                     self.scratch.d_act_s.device_ptr(),
@@ -4501,6 +4518,9 @@ impl Qwen4Engine {
                     10_240,
                     tap_off,
                     w_i32,
+                    0,
+                    0,
+                    0,
                 )?;
                 return Ok(true);
             } else {
@@ -4713,39 +4733,31 @@ impl Qwen4Engine {
                             )?;
                         }
                     }
-                    // Fused Conv1d+SiLU + Coalesced LDG.256/STG.256 GDN Verify Replay (-30 graph nodes!)
-                    self.kernels.gdn_conv1d_verify_replay_b8(
-                        stream,
-                        st.s_state.device_ptr(),
-                        st.verify_qkvz.device_ptr(),
-                        gdn.conv_w.device_ptr(),
-                        st.conv_ring.device_ptr(),
-                        self.scratch.d_gdn_ab.device_ptr(),
-                        self.scratch.d_gdn_ab.device_ptr() + (32 * 2) as u64,
-                        gdn.a_log.device_ptr(),
-                        gdn.dt_bias.device_ptr(),
-                        self.scratch.d_gdn_core.device_ptr(),
-                        st.diary_k.device_ptr(),
-                        st.diary_delta.device_ptr(),
-                        st.diary_alpha.device_ptr(),
-                        pos_ptr,
-                        replay_meta_ptr,
-                        VERIFY_MAX_W as i32,
-                        64,
-                        w_i32,
-                    )?;
-                    // Fused RMSNormGated + MXFP8 activation quantizer (-30 nodes!) -> 512-CTA 4-way Split-K out_proj!
+                    // Fused Conv1d+SiLU + GDN Verify Replay + Last-Tile RMSNormGated + MXFP8 (-30 graph nodes!)
                     match &gdn.out_proj {
                         GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } => {
-                            self.kernels.gdn_rmsnorm_gated_sigmoid_mxfp8_prefill(
+                            self.kernels.gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8(
                                 stream,
-                                self.scratch.d_gdn_core.device_ptr(),
-                                st.verify_qkvz.device_ptr() + (HC_DIM * 2) as u64,
+                                st.s_state.device_ptr(),
+                                st.verify_qkvz.device_ptr(),
+                                gdn.conv_w.device_ptr(),
+                                st.conv_ring.device_ptr(),
+                                self.scratch.d_gdn_ab.device_ptr(),
+                                self.scratch.d_gdn_ab.device_ptr() + (32 * 2) as u64,
+                                gdn.a_log.device_ptr(),
+                                gdn.dt_bias.device_ptr(),
                                 gdn.norm_w.device_ptr(),
-                                0,
+                                self.scratch.d_gdn_core.device_ptr(),
                                 self.scratch.d_act_q.device_ptr(),
                                 self.scratch.d_act_s.device_ptr(),
-                                12_288,
+                                self.scratch.d_gdn_head_done.device_ptr(),
+                                st.diary_k.device_ptr(),
+                                st.diary_delta.device_ptr(),
+                                st.diary_alpha.device_ptr(),
+                                pos_ptr,
+                                replay_meta_ptr,
+                                VERIFY_MAX_W as i32,
+                                64,
                                 w_i32,
                             )?;
                             self.kernels.gemv_mxfp8_w_prequant(
@@ -4770,6 +4782,26 @@ impl Qwen4Engine {
                             attn_inj_slots = -4;
                         }
                         GpuLinearWeight::Bf16 { .. } => {
+                            self.kernels.gdn_conv1d_verify_replay_b8(
+                                stream,
+                                st.s_state.device_ptr(),
+                                st.verify_qkvz.device_ptr(),
+                                gdn.conv_w.device_ptr(),
+                                st.conv_ring.device_ptr(),
+                                self.scratch.d_gdn_ab.device_ptr(),
+                                self.scratch.d_gdn_ab.device_ptr() + (32 * 2) as u64,
+                                gdn.a_log.device_ptr(),
+                                gdn.dt_bias.device_ptr(),
+                                self.scratch.d_gdn_core.device_ptr(),
+                                st.diary_k.device_ptr(),
+                                st.diary_delta.device_ptr(),
+                                st.diary_alpha.device_ptr(),
+                                pos_ptr,
+                                replay_meta_ptr,
+                                VERIFY_MAX_W as i32,
+                                64,
+                                w_i32,
+                            )?;
                             self.kernels.gdn_rmsnorm_gated_sigmoid_mxfp8_prefill(
                                 stream,
                                 self.scratch.d_gdn_core.device_ptr(),
@@ -5023,19 +5055,13 @@ impl Qwen4Engine {
                 GpuLinearWeight::Mxfp8 { q, s, .. } => (q.device_ptr(), s.device_ptr(), true),
                 GpuLinearWeight::Bf16 { w, .. } => (w.device_ptr(), 0, false),
             };
-            self.kernels.qwen4_router_gemm_bf16_w_splitk(
+            // Single-launch HMMA Split-K=4 Router + Top-8 + Union (-40 graph nodes!)
+            self.kernels.qwen4_router_gemm_topk8_union_w(
                 stream,
                 self.scratch.d_mixed.device_ptr(),
                 layer.moe.router_w.device_ptr(),
                 self.scratch.d_hc_a_part.device_ptr(),
                 self.scratch.d_splitk_tile_done.device_ptr(),
-                self.scratch.d_router_logits.device_ptr(),
-                w_i32,
-                257,
-                HIDDEN_SIZE as i32,
-            )?;
-            self.kernels.qwen4_router_topk8_and_union(
-                stream,
                 self.scratch.d_router_logits.device_ptr(),
                 self.scratch.d_topk_ids.device_ptr(),
                 self.scratch.d_topk_w.device_ptr(),
@@ -5045,6 +5071,8 @@ impl Qwen4Engine {
                 self.scratch.d_moe_slot_map.device_ptr(),
                 self.scratch.d_moe_n_uniq.device_ptr(),
                 w_i32,
+                257,
+                HIDDEN_SIZE as i32,
             )?;
             if w_i32 <= 8 && mlp_has_f16 {
                 self.kernels.qwen4_moe_w13_union_nvfp4_w8(
@@ -5518,41 +5546,15 @@ impl Qwen4Engine {
         let n_acc_i32 = n_acc as i32;
 
         unsafe {
-            // 1. PLE conv_ring
-            self.kernels.ple_commit_conv_ring(
+            // Single 41-CTA parallel wave committing 1 PLE + 30 GDN + 10 QSA rings (~3 us vs ~200 us!)
+            self.kernels.commit_all_rings(
                 &self.stream,
-                self.scratch.d_ple_u_norm.device_ptr(),
-                self.ple_conv_ring.device_ptr(),
+                self.d_commit_ring_ptrs.device_ptr(),
                 0,
                 start_pos,
                 0,
                 n_acc_i32,
             )?;
-            // 2. 30x GDN conv_ring (strided directly from st.verify_qkvz!)
-            for g in &self.gdn_states {
-                self.kernels.gdn_conv1d_commit_ring_strided(
-                    &self.stream,
-                    g.verify_qkvz.device_ptr(),
-                    g.conv_ring.device_ptr(),
-                    0,
-                    start_pos,
-                    n_acc_i32,
-                    4,
-                    12_288,
-                )?;
-            }
-            // 3. 10x QSA tail_raw_k
-            for q in &self.qsa_states {
-                self.kernels.qsa_indexer_commit_tail(
-                    &self.stream,
-                    q.verify_idx_qk.device_ptr(),
-                    q.tail_raw_k.device_ptr(),
-                    0,
-                    start_pos,
-                    0,
-                    n_acc_i32,
-                )?;
-            }
         }
 
         // Advance host PLE hash state by ONLY the accepted tokens!
@@ -5696,8 +5698,8 @@ impl Qwen4Engine {
                 self.kernels.hc_down_inj_hmma_w8(st, self.scratch.d_n_norm_h2.device_ptr(), qd.device_ptr(), sd.device_ptr(), self.scratch.d_hc_a_part.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_hc_a.device_ptr(), self.scratch.d_hc_inj.device_ptr(), 260, w)?;
                 Ok(())
             })?;
-            measure("hc_up_mix_mxfp8_w_quant (Attn 40)", 40, &mut |st| unsafe {
-                self.kernels.hc_up_mix_mxfp8_w_quant(st, self.scratch.d_hc_a.device_ptr(), self.scratch.d_r_wide.device_ptr(), self.scratch.d_inv_rms.device_ptr(), hc.w_norm.device_ptr(), qu.device_ptr(), su.device_ptr(), self.scratch.d_mixed.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), 0, 10240, 0, w)?;
+            measure("hc_up_mix_w_quant 256CTA (Attn 40)", 40, &mut |st| unsafe {
+                self.kernels.hc_up_mix_mxfp8_w_quant_256cta(st, self.scratch.d_hc_a.device_ptr(), self.scratch.d_r_wide.device_ptr(), self.scratch.d_inv_rms.device_ptr(), hc.w_norm.device_ptr(), qu.device_ptr(), su.device_ptr(), self.scratch.d_hc_up_out.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_mixed.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), 0, 10240, 0, w, 0, 0, 0)?;
                 Ok(())
             })?;
             measure("hc_up_mix_w+f16 (256CTA MLP+Fin 41)", 41, &mut |st| unsafe {
@@ -5721,8 +5723,8 @@ impl Qwen4Engine {
                     Ok(())
                 })?;
             }
-            measure("gdn_conv1d_verify_replay (fused!)", 30, &mut |st| unsafe {
-                self.kernels.gdn_conv1d_verify_replay_b8(st, gst.s_state.device_ptr(), gst.verify_qkvz.device_ptr(), gdn.conv_w.device_ptr(), gst.conv_ring.device_ptr(), self.scratch.d_gdn_ab.device_ptr(), self.scratch.d_gdn_ab.device_ptr() + 64, gdn.a_log.device_ptr(), gdn.dt_bias.device_ptr(), self.scratch.d_gdn_core.device_ptr(), gst.diary_k.device_ptr(), gst.diary_delta.device_ptr(), gst.diary_alpha.device_ptr(), pos_ptr, rm_ptr, 16, 64, w)?;
+            measure("gdn_conv1d_verify_replay+norm+mx", 30, &mut |st| unsafe {
+                self.kernels.gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8(st, gst.s_state.device_ptr(), gst.verify_qkvz.device_ptr(), gdn.conv_w.device_ptr(), gst.conv_ring.device_ptr(), self.scratch.d_gdn_ab.device_ptr(), self.scratch.d_gdn_ab.device_ptr() + 64, gdn.a_log.device_ptr(), gdn.dt_bias.device_ptr(), gdn.norm_w.device_ptr(), self.scratch.d_gdn_core.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), self.scratch.d_gdn_head_done.device_ptr(), gst.diary_k.device_ptr(), gst.diary_delta.device_ptr(), gst.diary_alpha.device_ptr(), pos_ptr, rm_ptr, 16, 64, w)?;
                 Ok(())
             })?;
             if let GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } = &gdn.out_proj {
@@ -5747,7 +5749,7 @@ impl Qwen4Engine {
                 self.kernels.qsa_indexer_topk_fp16_fast_stage2(st, self.scratch.d_qsa_scores.device_ptr(), self.scratch.d_qsa_sel_blocks.device_ptr(), self.scratch.d_qsa_num_sel.device_ptr(), pos_ptr, 0, w, score_stride)?;
                 Ok(())
             })?;
-            measure("qsa splitk_attn(32) + reduce_q", 10, &mut |st| unsafe {
+            measure("qsa splitk(32) + reduce_q", 10, &mut |st| unsafe {
                 self.kernels.qsa_sparse_attn_fused_quant(st, self.scratch.d_qsa_q_rope.device_ptr(), self.scratch.d_qsa_qkv_idx.device_ptr(), qst.k_data.device_ptr(), ks, qst.v_data.device_ptr(), vs, self.scratch.d_qsa_sel_blocks.device_ptr(), self.scratch.d_qsa_num_sel.device_ptr(), self.scratch.d_qsa_part_o.device_ptr(), self.scratch.d_qsa_part_m.device_ptr(), self.scratch.d_qsa_part_l.device_ptr(), self.scratch.d_qsa_attn_gated.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), pos_ptr, 0, w, max_seq, 32, self.config.kv_mode, 9856)?;
                 Ok(())
             })?;
@@ -5770,9 +5772,8 @@ impl Qwen4Engine {
         unsafe {
             self.kernels.qwen4_moe_build_union(&self.stream, self.scratch.d_topk_ids.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w)?;
         }
-        measure("moe router HMMA-SK4+LastCTA + union", 40, &mut |st| unsafe {
-            self.kernels.qwen4_router_gemm_bf16_w_splitk(st, self.scratch.d_mixed.device_ptr(), moe.router_w.device_ptr(), self.scratch.d_hc_a_part.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_router_logits.device_ptr(), w, 257, 2048)?;
-            self.kernels.qwen4_router_topk8_and_union(st, self.scratch.d_router_logits.device_ptr(), self.scratch.d_topk_ids.device_ptr(), self.scratch.d_topk_w.device_ptr(), self.scratch.d_shared_gate.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w)?;
+        measure("moe router 1-launch fused+union", 40, &mut |st| unsafe {
+            self.kernels.qwen4_router_gemm_topk8_union_w(st, self.scratch.d_mixed.device_ptr(), moe.router_w.device_ptr(), self.scratch.d_hc_a_part.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_router_logits.device_ptr(), self.scratch.d_topk_ids.device_ptr(), self.scratch.d_topk_w.device_ptr(), self.scratch.d_shared_gate.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w, 257, 2048)?;
             Ok(())
         })?;
         measure("moe_w13_union_w8 (E_uniq=64!)", 40, &mut |st| unsafe {
@@ -5791,6 +5792,141 @@ impl Qwen4Engine {
             })?;
         }
         println!("  TOTAL SUM (warm-L2 projection): {:.3} ms", total_proj);
+
+        // TRUE COLD-GDDR7 40-layer sweep (realistic E_uniq=42 across W=8 tokens, NO L2 cache illusion!)
+        let tids42: Vec<i32> = (0..64).map(|i| (i * 5) % 42).collect();
+        self.scratch.d_topk_ids.copy_from_host_prefix(&tids42)?;
+        unsafe {
+            self.kernels.qwen4_moe_build_union(&self.stream, self.scratch.d_topk_ids.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w)?;
+        }
+        self.stream.synchronize()?;
+        println!("\n=== TRUE COLD-GDDR7 40-Layer Sweep (W=8, E_uniq=42, ctx={ctx_len}) ===");
+        let mut cold_tot = 0.0f64;
+        let mut measure_cold = |name: &str, bytes_mb: f64, f: &mut dyn FnMut(&CudaStream) -> Result<()>| -> Result<()> {
+            let e0 = CudaEvent::create_timing(&self.ctx)?;
+            let e1 = CudaEvent::create_timing(&self.ctx)?;
+            f(&self.stream)?;
+            self.stream.synchronize()?;
+            e0.record(&self.stream)?;
+            for _ in 0..3 { f(&self.stream)?; }
+            e1.record(&self.stream)?;
+            e1.synchronize()?;
+            let ms = (e0.elapsed_ms(&e1)? as f64) / 3.0;
+            cold_tot += ms;
+            let bw = bytes_mb / ms; // MB/ms == GB/s
+            println!("  {:<36} {:6.3} ms | {:6.0} MB | {:6.0} GB/s", name, ms, bytes_mb, bw);
+            Ok(())
+        };
+        measure_cold("81x HC (down+up+inj)", 343.0, &mut |st| unsafe {
+            for l in 0..NUM_LAYERS {
+                for (si, hc) in [&self.layers[l].attn_hc, &self.layers[l].mlp_hc].iter().enumerate() {
+                    if let (GpuLinearWeight::Mxfp8 { q: qd, s: sd, .. }, GpuLinearWeight::Mxfp8 { q: qu, s: su, .. }) = (&hc.w_down_inj, &hc.w_up_inter) {
+                        self.kernels.hc_down_inj_hmma_w8(st, self.scratch.d_n_norm_h2.device_ptr(), qd.device_ptr(), sd.device_ptr(), self.scratch.d_hc_a_part.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_hc_a.device_ptr(), self.scratch.d_hc_inj.device_ptr(), 260, w)?;
+                        if si == 0 {
+                            self.kernels.hc_up_mix_mxfp8_w_quant_256cta(st, self.scratch.d_hc_a.device_ptr(), self.scratch.d_r_wide.device_ptr(), self.scratch.d_inv_rms.device_ptr(), hc.w_norm.device_ptr(), qu.device_ptr(), su.device_ptr(), self.scratch.d_hc_up_out.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_mixed.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), 0, 10240, 0, w, 0, 0, 0)?;
+                        } else {
+                            self.kernels.hc_up_mix_mxfp8_w_ex(st, self.scratch.d_hc_a.device_ptr(), self.scratch.d_r_wide.device_ptr(), self.scratch.d_inv_rms.device_ptr(), hc.w_norm.device_ptr(), qu.device_ptr(), su.device_ptr(), self.scratch.d_mixed.device_ptr(), 0, 10240, 0, w, 0, 0, 0, self.scratch.d_act_q.device_ptr())?;
+                        }
+                    }
+                    self.kernels.hc_inject_and_rms_stats(st, self.scratch.d_r_wide.device_ptr(), self.scratch.d_moe_y9.device_ptr(), self.scratch.d_hc_inj.device_ptr(), self.scratch.d_inv_rms.device_ptr(), -4, w, RMS_EPS)?;
+                }
+            }
+            Ok(())
+        })?;
+        measure_cold("30x GDN in_proj_qkvz+ab", 779.0, &mut |st| unsafe {
+            let mut gi = 0usize;
+            for l in 0..NUM_LAYERS {
+                if let AttnLayerWeights::Gdn(ref gdn) = self.layers[l].attn {
+                    let gst = &self.gdn_states[gi]; gi += 1;
+                    if let GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } = &gdn.in_proj_qkvz {
+                        self.kernels.gemv_mxfp8_w_prequant(st, self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), q.device_ptr(), s.device_ptr(), gst.verify_qkvz.device_ptr(), w, *rows, *cols, false, 1, 1, self.scratch.d_mixed.device_ptr(), gdn.in_proj_ab.device_ptr(), self.scratch.d_gdn_ab.device_ptr(), 64)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        measure_cold("30x GDN replay+norm+mxfp8", 120.0, &mut |st| unsafe {
+            let mut gi = 0usize;
+            for l in 0..NUM_LAYERS {
+                if let AttnLayerWeights::Gdn(ref gdn) = self.layers[l].attn {
+                    let gst = &self.gdn_states[gi]; gi += 1;
+                    self.kernels.gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8(st, gst.s_state.device_ptr(), gst.verify_qkvz.device_ptr(), gdn.conv_w.device_ptr(), gst.conv_ring.device_ptr(), self.scratch.d_gdn_ab.device_ptr(), self.scratch.d_gdn_ab.device_ptr() + 64, gdn.a_log.device_ptr(), gdn.dt_bias.device_ptr(), gdn.norm_w.device_ptr(), self.scratch.d_gdn_core.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), self.scratch.d_gdn_head_done.device_ptr(), gst.diary_k.device_ptr(), gst.diary_delta.device_ptr(), gst.diary_alpha.device_ptr(), pos_ptr, rm_ptr, 16, 64, w)?;
+                }
+            }
+            Ok(())
+        })?;
+        measure_cold("30x GDN out_proj SK4", 260.0, &mut |st| unsafe {
+            for l in 0..NUM_LAYERS {
+                if let AttnLayerWeights::Gdn(ref gdn) = self.layers[l].attn {
+                    if let GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } = &gdn.out_proj {
+                        self.kernels.gemv_mxfp8_w_prequant(st, self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), q.device_ptr(), s.device_ptr(), self.scratch.d_moe_y9.device_ptr(), w, *rows, *cols, true, 4, 4, 0, 0, 0, 0)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        measure_cold("10x QSA full (qkv+idx+fp32+o)", 350.0, &mut |st| unsafe {
+            let mut qi = 0usize;
+            for l in 0..NUM_LAYERS {
+                if let AttnLayerWeights::Qsa(ref qsa) = self.layers[l].attn {
+                    let qst = &self.qsa_states[qi]; qi += 1;
+                    let ks = qst.k_scale.as_ref().map_or(0, DeviceBuffer::device_ptr);
+                    let vs = qst.v_scale.as_ref().map_or(0, DeviceBuffer::device_ptr);
+                    if let GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } = &qsa.qkv_idx_proj {
+                        self.kernels.gemv_mxfp8_w_prequant(st, self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), q.device_ptr(), s.device_ptr(), self.scratch.d_qsa_qkv_idx.device_ptr(), w, *rows, *cols, false, 1, 1, 0, 0, 0, 0)?;
+                    }
+                    self.kernels.qsa_indexer_topk_mxfp8_fast_stage1(st, self.scratch.d_qsa_iq_rope.device_ptr(), qst.k_bar_q.device_ptr(), qst.k_bar_s.device_ptr(), self.scratch.d_qsa_scores.device_ptr(), pos_ptr, 0, w, score_stride)?;
+                    self.kernels.qsa_indexer_topk_fp16_fast_stage2(st, self.scratch.d_qsa_scores.device_ptr(), self.scratch.d_qsa_sel_blocks.device_ptr(), self.scratch.d_qsa_num_sel.device_ptr(), pos_ptr, 0, w, score_stride)?;
+                    self.kernels.qsa_sparse_attn_fused_quant(st, self.scratch.d_qsa_q_rope.device_ptr(), self.scratch.d_qsa_qkv_idx.device_ptr(), qst.k_data.device_ptr(), ks, qst.v_data.device_ptr(), vs, self.scratch.d_qsa_sel_blocks.device_ptr(), self.scratch.d_qsa_num_sel.device_ptr(), self.scratch.d_qsa_part_o.device_ptr(), self.scratch.d_qsa_part_m.device_ptr(), self.scratch.d_qsa_part_l.device_ptr(), self.scratch.d_qsa_attn_gated.device_ptr(), self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), pos_ptr, 0, w, max_seq, 32, self.config.kv_mode, 9856)?;
+                    if let GpuLinearWeight::Mxfp8 { q, s, rows, cols, .. } = &qsa.o_proj {
+                        self.kernels.gemv_mxfp8_w_prequant(st, self.scratch.d_act_q.device_ptr(), self.scratch.d_act_s.device_ptr(), q.device_ptr(), s.device_ptr(), self.scratch.d_moe_y9.device_ptr(), w, *rows, *cols, true, 4, 4, 0, 0, 0, 0)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        measure_cold("40x MoE router 1-launch", 42.1, &mut |st| unsafe {
+            for l in 0..NUM_LAYERS {
+                let m = &self.layers[l].moe;
+                self.kernels.qwen4_router_gemm_topk8_union_w(st, self.scratch.d_mixed.device_ptr(), m.router_w.device_ptr(), self.scratch.d_hc_a_part.device_ptr(), self.scratch.d_splitk_tile_done.device_ptr(), self.scratch.d_router_logits.device_ptr(), self.scratch.d_topk_ids.device_ptr(), self.scratch.d_topk_w.device_ptr(), self.scratch.d_shared_gate.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w, 257, 2048)?;
+            }
+            Ok(())
+        })?;
+        // Re-seed exact E_uniq=42 union after router sweep!
+        self.scratch.d_topk_ids.copy_from_host_prefix(&tids42)?;
+        unsafe {
+            self.kernels.qwen4_moe_build_union(&self.stream, self.scratch.d_topk_ids.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), w)?;
+        }
+        measure_cold("40x MoE w13_union_w8 (E_uniq=42)", 2069.0, &mut |st| unsafe {
+            for l in 0..NUM_LAYERS {
+                let m = &self.layers[l].moe;
+                let (d13, s13, mx) = match &m.shared_w13_pair {
+                    GpuLinearWeight::Mxfp8 { q, s, .. } => (q.device_ptr(), s.device_ptr(), true),
+                    GpuLinearWeight::Bf16 { w, .. } => (w.device_ptr(), 0, false),
+                };
+                self.kernels.qwen4_moe_w13_union_nvfp4_w8(st, self.scratch.d_act_q.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), m.w13_q_pair.device_ptr(), m.w13_s_pair.device_ptr(), m.s2_gate.device_ptr(), m.s2_up.device_ptr(), d13, s13, mx, self.scratch.d_moe_h_mid.device_ptr(), w)?;
+            }
+            Ok(())
+        })?;
+        measure_cold("40x MoE w2_union_w8 (E_uniq=42)", 1035.0, &mut |st| unsafe {
+            for l in 0..NUM_LAYERS {
+                let m = &self.layers[l].moe;
+                let (d2, s2, mx) = match &m.shared_w2 {
+                    GpuLinearWeight::Mxfp8 { q, s, .. } => (q.device_ptr(), s.device_ptr(), true),
+                    GpuLinearWeight::Bf16 { w, .. } => (w.device_ptr(), 0, false),
+                };
+                self.kernels.qwen4_moe_w2_union_nvfp4_w8(st, self.scratch.d_moe_h_mid.device_ptr(), self.scratch.d_moe_uniq_experts.device_ptr(), self.scratch.d_moe_tok_mask.device_ptr(), self.scratch.d_moe_slot_map.device_ptr(), self.scratch.d_moe_n_uniq.device_ptr(), self.scratch.d_topk_w.device_ptr(), self.scratch.d_shared_gate.device_ptr(), m.w2_q.device_ptr(), m.w2_s.device_ptr(), m.s2_down.device_ptr(), d2, s2, mx, self.scratch.d_moe_y9.device_ptr(), w)?;
+            }
+            Ok(())
+        })?;
+        if let GpuLinearWeight::Mxfp8 { q, s, .. } = &self.lm_head {
+            measure_cold("1x LM head MXFP8 greedy", 524.4, &mut |st| unsafe {
+                self.kernels.lm_head_mxfp8_w_stats(st, self.scratch.d_mixed.device_ptr(), q.device_ptr(), s.device_ptr(), 0, self.scratch.d_lm_tile_max.device_ptr(), self.scratch.d_lm_tile_arg.device_ptr(), 0, 0, 0.0, w, VOCAB_SIZE as i32, false)?;
+                self.kernels.lm_head_tile_argmax_reduce(st, self.scratch.d_lm_tile_max.device_ptr(), self.scratch.d_lm_tile_arg.device_ptr(), self.scratch.d_argmax.device_ptr(), w, LM_GRID_V as i32)?;
+                Ok(())
+            })?;
+        }
+        println!("  TRUE COLD-GDDR7 TOTAL: {:6.3} ms (roofline @ 1.55 TB/s = 3.56 ms!)", cold_tot);
         Ok(())
     }
 

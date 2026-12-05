@@ -362,6 +362,35 @@ impl CudaContext {
         }
     }
 
+    /// Activate a stream persisting-L2 access policy window with RAII teardown:
+    /// on drop, synchronizes `stream`, resets the stream's access policy window to `NORMAL` (0 bytes),
+    /// and resets `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` to `0` before the caller's backing slab is freed.
+    pub fn activate_l2_persist_window(
+        &self,
+        stream: &CudaStream,
+        base_ptr: u64,
+        num_bytes: usize,
+        hit_ratio: f32,
+    ) -> CudaResult<L2PersistWindowGuard> {
+        let clamped = num_bytes.min(58 * 1024 * 1024);
+        self.set_persisting_l2_cache_size(clamped)?;
+        if let Err(e) = stream.set_access_policy_window(
+            base_ptr,
+            clamped,
+            hit_ratio,
+            crate::ffi::CU_ACCESS_PROPERTY_PERSISTING,
+            crate::ffi::CU_ACCESS_PROPERTY_NORMAL,
+        ) {
+            let _ = self.set_persisting_l2_cache_size(0);
+            return Err(e);
+        }
+        Ok(L2PersistWindowGuard {
+            api: self.api,
+            ctx: self.ctx,
+            stream: stream.raw(),
+        })
+    }
+
     /// Create a non-owning `DeviceBuffer<T>` sub-view inside a parent slab allocation and upload `data`.
     ///
     /// # Safety
@@ -410,6 +439,49 @@ impl CudaContext {
         };
         buf.copy_from_host(data)?;
         Ok(buf)
+    }
+
+    /// Create a non-owning `DeviceBuffer<T>` sub-view inside an already-allocated/zeroed parent slab.
+    ///
+    /// # Safety
+    /// Same lifetime and non-aliasing requirements as `sub_alloc_from_slice`.
+    pub(crate) unsafe fn sub_alloc_view<T: DevicePod>(
+        &self,
+        slab: &DeviceBuffer<u8>,
+        byte_offset: usize,
+        len: usize,
+    ) -> CudaResult<DeviceBuffer<T>> {
+        assert!(mem::size_of::<T>() > 0);
+        let bytes = len
+            .checked_mul(mem::size_of::<T>())
+            .ok_or_else(|| CudaError::InvalidArgument("sub_alloc_view byte size overflow".into()))?;
+        let end = byte_offset
+            .checked_add(bytes)
+            .ok_or_else(|| CudaError::InvalidArgument("sub_alloc_view offset overflow".into()))?;
+        if end > slab.byte_len() {
+            return Err(CudaError::InvalidArgument(format!(
+                "sub_alloc_view out of bounds: {end} > {}",
+                slab.byte_len()
+            )));
+        }
+        let eff_ptr = slab
+            .device_ptr()
+            .checked_add(byte_offset as u64)
+            .ok_or_else(|| CudaError::InvalidArgument("sub_alloc_view effective pointer overflow".into()))?;
+        if eff_ptr % (mem::align_of::<T>() as u64) != 0 {
+            return Err(CudaError::InvalidArgument(format!(
+                "sub_alloc_view unaligned effective ptr 0x{eff_ptr:x} (base=0x{:x}, offset={byte_offset}) for align {}",
+                slab.device_ptr(),
+                mem::align_of::<T>()
+            )));
+        }
+        Ok(DeviceBuffer {
+            api: self.api,
+            ptr: eff_ptr,
+            len,
+            owned: false,
+            _marker: PhantomData,
+        })
     }
 
     pub fn alloc_zeroed<T: DevicePod>(&self, len: usize) -> CudaResult<DeviceBuffer<T>> {
@@ -785,6 +857,49 @@ impl Drop for CudaStream {
     fn drop(&mut self) {
         unsafe {
             let _ = (self.api.cuStreamDestroy_v2)(self.handle);
+        }
+    }
+}
+
+/// RAII guard for a stream persisting-L2 access policy window + context L2 reservation.
+/// On drop, synchronizes `stream`, resets the stream window to `NORMAL` (0 bytes), and
+/// clears `CU_LIMIT_PERSISTING_L2_CACHE_SIZE` to `0` so the caller's backing slab can be
+/// safely freed with zero dangling CUDA stream policy pointers.
+pub struct L2PersistWindowGuard {
+    api: &'static CudaDriverApi,
+    ctx: CUcontext,
+    stream: CUstream,
+}
+
+unsafe impl Send for L2PersistWindowGuard {}
+
+impl L2PersistWindowGuard {
+    pub fn synchronize_stream(&self) {
+        unsafe {
+            let _ = (self.api.cuCtxSetCurrent)(self.ctx);
+            let _ = (self.api.cuStreamSynchronize)(self.stream);
+        }
+    }
+}
+
+impl Drop for L2PersistWindowGuard {
+    fn drop(&mut self) {
+        let attr = CUstreamAttrValue::access_policy_window(CUaccessPolicyWindow {
+            base_ptr: std::ptr::null_mut(),
+            num_bytes: 0,
+            hitRatio: 0.0,
+            hitProp: crate::ffi::CU_ACCESS_PROPERTY_NORMAL,
+            missProp: crate::ffi::CU_ACCESS_PROPERTY_NORMAL,
+        });
+        unsafe {
+            let _ = (self.api.cuCtxSetCurrent)(self.ctx);
+            let _ = (self.api.cuStreamSynchronize)(self.stream);
+            let _ = (self.api.cuStreamSetAttribute)(
+                self.stream,
+                CU_STREAM_ATTRIBUTE_ACCESS_POLICY_WINDOW,
+                &attr as *const CUstreamAttrValue,
+            );
+            let _ = (self.api.cuCtxSetLimit)(CU_LIMIT_PERSISTING_L2_CACHE_SIZE, 0);
         }
     }
 }

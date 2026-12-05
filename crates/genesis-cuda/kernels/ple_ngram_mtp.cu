@@ -325,6 +325,86 @@ extern "C" __global__ void __launch_bounds__(256) ple_commit_conv_ring_kernel(
 }
 
 // ============================================================================
+// Kernel 3C: qwen4_commit_all_rings_kernel (1-Launch Fused 41-CTA Ring Commit!)
+// Replaces 41 eager ungraphed commit launches (1 PLE + 30 GDN + 10 QSA = ~0.20 ms)
+// with ONE single parallel wave (~3 us), 100% bit-identical to all 41 original kernels!
+// Table layout: ptrs[82] = (src_0, dst_0, ..., src_40, dst_40):
+//   - bid == 0      : PLE conv_ring (src=d_ple_u_norm [W,8192], dst=ple_conv_ring [9,8192])
+//   - bid == 1..30  : GDN conv_ring (src=verify_qkvz [W,12288], dst=conv_ring [4,8192])
+//   - bid == 31..40 : QSA tail_raw_k (src=verify_idx_qk [W,640], dst=tail_raw_k [3,128])
+// Grid: (41, 1, 1), Block: (256, 1, 1)
+// ============================================================================
+extern "C" __global__ void __launch_bounds__(256) qwen4_commit_all_rings_kernel(
+    const uint64_t* __restrict__ ptr_table,       // [82] static device pointers
+    const int* start_pos_ptr,
+    int start_pos_scalar,
+    const int* n_acc_ptr,
+    int n_acc_scalar
+) {
+    pdl_wait();
+    pdl_launch_dependents();
+
+    const int bid = static_cast<int>(blockIdx.x); // 0..40
+    const int tid = static_cast<int>(threadIdx.x); // 0..255
+    const int start_pos = start_pos_ptr ? *start_pos_ptr : start_pos_scalar;
+    const int n_acc = n_acc_ptr ? *n_acc_ptr : n_acc_scalar;
+    if (n_acc <= 0) return;
+
+    const __nv_bfloat16* src = reinterpret_cast<const __nv_bfloat16*>(ptr_table[bid * 2]);
+    __nv_bfloat16* dst       = reinterpret_cast<__nv_bfloat16*>(ptr_table[bid * 2 + 1]);
+
+    if (bid == 0) {
+        // PLE conv_ring [9, 8192] BF16: 256 threads x 4 uint4 = 8192 BF16!
+        const int first_t = (n_acc > 9) ? (n_acc - 9) : 0;
+        for (int t = first_t; t < n_acc; ++t) {
+            const int slot = (start_pos + t) % 9;
+            const uint4* s4 = reinterpret_cast<const uint4*>(src + static_cast<int64_t>(t) * 8192);
+            uint4* d4       = reinterpret_cast<uint4*>(dst + static_cast<int64_t>(slot) * 8192);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                d4[tid + k * 256] = s4[tid + k * 256];
+            }
+        }
+    } else if (bid <= 30) {
+        // 30x GDN conv_ring [4, 8192] BF16 from verify_qkvz [W, 12288]
+        const int first_t = (n_acc > 4) ? (n_acc - 4) : 0;
+        for (int t = first_t; t < n_acc; ++t) {
+            const int slot = (start_pos + t) & 3;
+            const uint4* s4 = reinterpret_cast<const uint4*>(src + static_cast<int64_t>(t) * 12288);
+            uint4* d4       = reinterpret_cast<uint4*>(dst + static_cast<int64_t>(slot) * 8192);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                d4[tid + k * 256] = s4[tid + k * 256];
+            }
+        }
+    } else {
+        // 10x QSA tail_raw_k [3, 128] BF16 from verify_idx_qk [W, 640] (offset +512)
+        if (tid < 128) {
+            const int rem0    = start_pos & 3;
+            const int total   = rem0 + n_acc;
+            const int new_rem = total & 3;
+            const int base_v  = total - new_rem;
+            __nv_bfloat16 staged[3];
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                if (k < new_rem) {
+                    const int v_idx = base_v + k;
+                    staged[k] = (v_idx < rem0)
+                        ? dst[v_idx * 128 + tid]
+                        : src[static_cast<int64_t>(v_idx - rem0) * 640 + 512 + tid];
+                }
+            }
+            #pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                if (k < new_rem) {
+                    dst[k * 128 + tid] = staged[k];
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Kernel 4: mtp_pre_fc_norm_kernel
 // Exact Qwen4 MTP pre-FC Gemma (1+w) RMSNorms:
 //   - blockIdx.x == 0: next_emb [T, 2048] normalized over 2048 -> emb_norm_out [T, 2048]

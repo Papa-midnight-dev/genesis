@@ -2,48 +2,48 @@
 
 **GENESIS** (`github.com/Papa-midnight-dev/genesis`) is a clean-sheet Rust + NVIDIA Blackwell (`sm_120a`) CUDA inference engine purpose-built to run **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`) at hardware roofline on a single consumer **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`, `600 W`)**.
 
-Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS v2 cold-loads in **`3.3–3.7 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.786 GiB` target + `0.446 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`) to graphed saturated-union continuous batching (`C = 64`).
+Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS v2 cold-loads in **`3.2–3.6 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.10–26.79 GiB` target + `0.508 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`, `540` verify nodes) to graphed saturated-union continuous batching (`C = 64`).
 
 ---
 
-## Verified GENESIS v2 Performance (RTX 5090, 32 GiB GDDR7, 600.00 W)
+## Verified GENESIS v2 Performance (RTX 5090, 32 GiB GDDR7, Stock 600.00 W)
 
-All numbers below were measured on the locked post-QA GENESIS v2 release build (`NVIDIA GeForce RTX 5090, 600.00 W, Driver 615.78.08`, `Layout B` MXFP8, native `fp4_e4m3_block16` QSA KV, `4/6`-NVFP4 `32,768` L2-resident hot-vocab DFlash 2 + protected 512-slot rolling OOV supplement + `--drafter auto`). Full unedited logs are saved in [`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt).
+All numbers below were measured on the locked post-QA GENESIS v2 Wave 3 release build (`NVIDIA GeForce RTX 5090, Stock 600.00 W, Driver 615.78.08`, `Layout B` MXFP8, native `fp4_e4m3_block16` QSA KV, hybrid `4/6`-NVFP4 5-layer DFlash 2 + exact target-identical MXFP8 `QMMA.SF` `49,152` hot-vocab draft LM head + L2-pinned SWA KV rings + 8-gram `--drafter auto`). Full unedited logs are saved in [`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt).
 
 ### Startup & Single-Stream (`C = 1`) Speculative / Long-Context Decode
 
 | Workload (`C = 1`, 256 tokens/domain) | Throughput / Latency | Mean `AL` | Notes |
 |---|---:|---:|---|
-| **Cold Model Load (`Qwen4-35B-A3B-NVFP4` + `19 GiB` PLE)** | **`3.33–3.68 s`** | — | Zero-copy mmap PLE/embed + parallel `MADV_POPULATE_READ` + GPU MXFP8 quant + async pinned MoE DMA (`8.5–9.3x` faster than v1, `-20 GiB` host RAM) |
-| **Plain `W = 1` Graphed PDL Decode** (5-domain mean) | **`379.3 tok/s`** | `1.00` | `2.63 ms/tok` (`451` graph nodes @ 4K ctx: `359.6 tok/s`) |
-| **Target `W = 8` Graphed PDL Verify** (`ctx = 4,096`) | **`5.37 ms`** (`T = 0`) / **`5.53 ms`** (`T > 0`) | — | `610` / `611` graph nodes (down from `6.81 ms` / `640` nodes in v1) |
-| **Auto (`--drafter auto`) Thinking Greedy (`T = 0`)** | **`600.9 tok/s`** | `3.53` | Struct **`780.0`**, Math `634.7`, Code `559.1`, Reasoning `534.3`, Prose `496.5` (`draft = 0.54–0.63 ms`) |
-| **Auto (`--drafter auto`) Thinking Sampled (`T = 0.8, p = 0.95`)** | **`617.2 tok/s`** | `3.75` | Fixed pre-draw `W = 8` (`0.0000`-TVD): Struct **`841.2`**, Math **`638.1`**, Reasoning `597.4`, Code `522.6`, Prose `486.6` |
-| **Direct / Non-Thinking Greedy (`T = 0`)** | **`527.6 tok/s`** | `3.03` | Math **`744.2`**, Code `521.7`, Dialogue `422.5`, TechSynth `422.0` |
-| **Direct / Non-Thinking Sampled (`T = 0.6, p = 0.95`)** | **`484.7 tok/s`** | `2.94` | Math `604.2`, Code `554.6`, TechSynth `404.3`, Dialogue `375.7` |
-| **SGLang Cookbook `8K -> 1K`** (`8,192 -> 1,024`, Direct `T = 0`) | **`499.9 tok/s`** | `3.02` | `TTFT = 296.7 ms`, `TPOT = 2.00 ms/tok`, **`E2E = 437.0 tok/s`** |
-| **Native `1M` Context (`1,048,000` tok) Plain `W = 1`** | **`270.3 tok/s`** | `1.00` | `3.700 ms/tok`, `QSA = 1.39 ms`, `100%` VRAM resident |
-| **Native `1M` Context (`1,048,000` tok) Live DFlash 2** | **`521.6 tok/s`** | `4.13` | `verify = 6.96 ms`, `draft = 0.69 ms`, `27.23 GiB / 32 GiB` VRAM |
-| **R8 Ultra-Wide Copy-Spec Whole-File Edit (`T = 0` / `T = 0.8`)** | **`1,452.9` / `1,410.9 tok/s`** | `12.75` | Zero-drift exact whole-file edit verification (`0.0000`-TVD) |
+| **Cold Model Load (`Qwen4-35B-A3B-NVFP4` + `19 GiB` PLE)** | **`3.20–3.64 s`** | — | Zero-copy mmap PLE/embed + parallel `MADV_POPULATE_READ` + GPU MXFP8 quant + async pinned MoE DMA (`8.5–9.7x` faster than v1, `-20 GiB` host RAM) |
+| **Plain `W = 1` Graphed PDL Decode** (5-domain mean) | **`355.0–362.0 tok/s`** | `1.00` | `2.76–2.82 ms/tok` (`451` graph nodes @ 4K ctx: `342.7 tok/s` under desktop P1; up to `379.3 tok/s` at clean P0) |
+| **Target `W = 8` Graphed PDL Verify** (`ctx = 4,096`) | **`5.73–5.86 ms`** (`T = 0`) / **`5.80 ms`** (`T > 0`) | — | **`540` / `541` graph nodes** (down from `610` in Wave 2 and `640` in v1; `1,456–1,649 GB/s` cold GDDR7) |
+| **Auto (`--drafter auto`) Thinking Greedy (`T = 0`)** | **`650.9 tok/s`** | **`3.86`** | Struct **`868.8`**, Math **`754.0`**, Reasoning `599.8`, Code `552.5`, Prose `479.2` (`draft = 0.49–0.53 ms`, `commit = 0.03–0.04 ms`) |
+| **Auto (`--drafter auto`) Thinking Sampled (`T = 0.8, p = 0.95`)** | **`582.7 tok/s`** | `3.66` | Unconditional fixed pre-draw `W = 8` (`0.0000`-TVD, exact 24-bit dyadic sampler): Struct **`832.4`**, Math **`629.9`**, Reasoning `565.0` |
+| **Direct / Non-Thinking Greedy (`T = 0`)** | **`525.2 tok/s`** | `3.00` | Math **`747.3`**, Code `529.4`, Dialogue `443.0`, TechSynth `381.1` (`commit = 0.01 ms`) |
+| **Direct / Non-Thinking Sampled (`T = 0.6, p = 0.95`)** | **`501.7 tok/s`** | **`3.13`** | Math **`811.9`**, Code `428.9`, Dialogue `423.2`, TechSynth `342.8` (`0.0000`-TVD) |
+| **SGLang Cookbook `8K -> 1K`** (`8,192 -> 1,024`, Direct `T = 0`) | **`456.6 tok/s`** | `2.63` | `TTFT = 314.2 ms`, `TPOT = 2.19 ms/tok`, `E2E = 400.8 tok/s` (`529.2 tok/s` / `AL = 3.31` with `--drafter dflash2`) |
+| **Native `1M` Context (`1,048,000` tok) Plain `W = 1`** | **`258.9 tok/s`** | `1.00` | `3.863 ms/tok`, `QSA = 1.38 ms`, `100%` VRAM resident |
+| **Native `1M` Context (`1,048,000` tok) Live DFlash 2** | **`560.7 tok/s`** | **`4.40`** | `verify = 7.19 ms`, **`draft = 0.53 ms`**, **`26.61 GiB / 32 GiB`** VRAM (`chunk = 2048`) |
+| **R8 Ultra-Wide Copy-Spec Whole-File Edit (`T = 0` / `T = 0.8`)** | **`1,381.9` / `1,351.2 tok/s`** | `12.75` | Zero-drift exact whole-file edit verification (`0.0000`-TVD) |
 
 ### Cold Prefill Throughput (`4K` to Native `1M`, `chunk_size = 4096`, `26.786 GiB / 32 GiB` VRAM)
 
 | Prompt Length | Wall Time | Throughput | Top Stage Breakdown |
 |---:|---:|---:|---|
-| **`4,096` (`4K`)** | `129.28 ms` | **`31,683.3 tok/s`** | MoE `33.8`, GDN `28.1`, Dense `22.5`, HC `19.6`, QSA-FA `17.0`, Idx `2.9`, PLE `1.6` ms |
-| **`32,768` (`32K`)** | `1.118 s` | **`29,318.2 tok/s`** | MoE `264.2`, QSA-FA `238.9`, GDN `225.3`, Dense `181.4`, HC `156.6`, Idx `33.7` ms |
-| **`131,072` (`128K`)** | `4.669 s` | **`28,075.0 tok/s`** | QSA-FA `1.07s`, MoE `1.06s`, GDN `0.90s`, Dense `0.73s`, HC `0.63s`, Idx `0.23s` |
-| **`1,000,000` (`1M` NIAH Case 11)** | **`44.48 s`** | **`22,482.3 tok/s`** | Live Needle-in-a-Haystack `50%` depth — **`PASS` (`12/12` across `512 -> 1,048,000`)** |
-| **`1,048,576` (`1Mi`)** | **`47.806 s`** | **`21,933.8 tok/s`** | K-tiled deterministic Idx `11.89s` (`-30.5%` vs v1), QSA-FA `8.86s`, MoE `8.41s`, GDN `7.23s`, Dense `5.81s`, HC `5.05s` |
+| **`4,096` (`4K`)** | `136.24 ms` | **`30,065.4 tok/s`** | MoE `35.5`, GDN `29.7`, Dense `23.7`, HC `19.6`, QSA-FA `19.1`, Idx `2.9`, PLE `2.1` ms (`31,683 tok/s` at clean P0) |
+| **`32,768` (`32K`)** | `1.173 s` | **`27,933.4 tok/s`** | MoE `277.3`, QSA-FA `250.4`, GDN `239.2`, Dense `191.4`, HC `163.0`, Idx `34.8` ms |
+| **`131,072` (`128K`)** | `4.907 s` | **`26,708.7 tok/s`** | MoE `1.12s`, QSA-FA `1.12s`, GDN `0.95s`, Dense `0.76s`, HC `0.66s`, Idx `0.24s` |
+| **`1,000,000` (`1M` NIAH Case 11)** | **`47.34 s`** | **`21,123.7 tok/s`** | Live Needle-in-a-Haystack `50%` depth — **`PASS` (`12/12` across `512 -> 1,048,000`)** |
+| **`1,048,576` (`1Mi`)** | **`50.278 s`** | **`20,855.4 tok/s`** | K-tiled deterministic Idx `12.67s`, QSA-FA `9.25s`, MoE `8.80s`, GDN `7.64s`, Dense `6.18s`, HC `5.24s` |
 
 ### High-Batch Graphed Saturated-Union Concurrency (`C = 8..64`, `ctx = 2048`, `steps = 48`)
 
 | Concurrency `C` | Plain `W = 1` (`T = 0`) | DFlash 2 Greedy (`T = 0`) | DFlash 2 Sampled (`T = 0.8`, `0.0000`-TVD) | VRAM | Cross-Stream Isolation |
 |---:|---:|---:|---:|---:|---|
-| **`8`** | `510.6 tok/s` (`63.8/str`) | `1,101.6 tok/s` (`W = 6`, `137.7/str`) | `1,101.2 tok/s` (`W = 6`, `137.6/str`) | `20.74 GiB` | — |
-| **`16`** | `963.2 tok/s` (`60.2/str`) | `2,023.1 tok/s` (`W = 6`, `126.4/str`) | `1,858.5 tok/s` (`W = 6`, `116.2/str`) | `21.59 GiB` | — |
-| **`32`** | `1,764.8 tok/s` (`55.2/str`) | **`3,294.3 tok/s`** (`W = 6`, `102.9/str`) | **`2,986.7 tok/s`** (`W = 8`, `93.3/str`) | `23.27 GiB` | **`32/32` 100% BIT-EXACT vs `C = 1`** |
-| **`64`** | **`2,993.6 tok/s`** (`46.8/str`) | **`4,875.0 tok/s`** (`W = 4`, `76.2/str`) | **`4,212.8 tok/s`** (`W = 4`, `65.8/str`) | **`26.18 GiB`** | **`64/64` 100% BIT-EXACT vs `C = 1`** |
+| **`8`** | `491.4 tok/s` (`61.4/str`) | `1,063.1 tok/s` (`W = 6`, `132.9/str`) | `1,054.6 tok/s` (`W = 6`, `131.8/str`) | `20.81 GiB` | — |
+| **`16`** | `922.5 tok/s` (`57.7/str`) | `1,940.3 tok/s` (`W = 6`, `121.3/str`) | `1,769.9 tok/s` (`W = 6`, `110.6/str`) | `21.65 GiB` | — |
+| **`32`** | `1,680.3 tok/s` (`52.5/str`) | **`3,143.4 tok/s`** (`W = 6`, `98.2/str`) | **`2,831.6 tok/s`** (`W = 8`, `88.5/str`) | `23.34 GiB` | **`32/32` 100% BIT-EXACT vs `C = 1`** |
+| **`64`** | **`2,840.1 tok/s`** (`44.4/str`) | **`4,662.1 tok/s`** (`W = 4`, `72.8/str`) | **`3,986.2 tok/s`** (`W = 4`, `62.3/str`) | **`26.26 GiB`** | **`64/64` 100% BIT-EXACT vs `C = 1`** |
 
 ### Production `genesis-server` Live Gauntlet & 90-Second Mixed Soak
 
@@ -64,8 +64,8 @@ All numbers below were measured on the locked post-QA GENESIS v2 release build (
   - **Layout B Weight Hierarchy (`19.143 GiB` GPU VRAM)**: Load-time packs large dense projections (`>= 256 x 2048`) and `lm_head` into **`MXFP8`** (`QMMA.SF`, `838–967 TFLOPS`), preserves ModelOpt `0.48.0` **`NVFP4`** (`group_size = 16`) routed experts (`17.30 GiB`) with Decode-Once `HMMA` Union MoE + Virtual-Expert `#256` shared expert + 3D TMA `OMMA.SF` prefill, and keeps small sensitive parameters (`conv1d`, `in_proj_a/b`, `A_log`, `dt_bias`, routers, `ple.*`, norms) in BF16/FP32. Opt-in **`Layout B-Strict`** (`+0.947 GiB` BF16 `lm_head` top-8 rescore) and **`Layout A`** (BF16 dense) are also supported.
   - **Zero-Copy Host-DDR5 Embeddings & PLE (`3.3–3.7 s` Cold Load)**: `embed_tokens` (`0.947 GiB` BF16) and `ple_embedding.ngram_embedding` (`19.074 GiB` FP8 across 128 shards) map directly over safetensors shards (`MADV_RANDOM` + concurrent Rayon `MADV_POPULATE_READ` joined before decode) while dense MXFP8 quantization runs on GPU and MoE NVFP4 weights stream over overlapped pinned DMA (`0 GiB` GPU VRAM, `-20 GiB` host RAM vs v1).
   - **Native `1M` Context (`fp4_e4m3_block16` QSA KV + K-Tiled Indexer + Zero-Snapshot GDN)**: 10 QSA layers use native `fp4_e4m3_block16` KV + 4-token compressed `MXFP8` indexer keys (`5.95 GiB` at `1,048,576` tokens), exact compile-time FP64 `1M` RoPE-64, K-tiled streaming top-512 (`<= 48 MiB` working set) with deterministic ascending tie-break, and transactional verify tail-key commit; 30 Gated DeltaNet layers use chunk-64 WY prefill and fused conv1d + coalesced `LDG.256/STG.256` zero-snapshot Replay-at-Next-Step verify.
-  - **Homogeneous Non-Cluster PDL CUDA Graphs (`610–611` verify nodes + `C = 64` Batch Graphs)**: Fused Hyper-Connection layer boundaries (`hc_down_inj_hmma_w8` Split-K=8 with range validation & device `acq_rel` reduction), 2-group K-pipelined `W <= 8` Union NVFP4 MoE (`w13`/`w2`), domain-separated SplitMix64 RNG, 2-pass exact BF16-ordinal `BlockVerify` (`TVD = 2.214e-16`, `64/64` bit-exact seeds), and cached `C = 64` forward/draft/commit CUDA graphs with overlapped metadata staging.
-  - **`4/6`-NVFP4 `32K` L2-Resident DFlash 2 + `--drafter auto`**: `0.446 GiB` 5-layer causal SWA-2048 DFlash 2 drafter with `32,768` NVFP4 hot-vocab LM head (`0.54–0.69 ms/draft`), protected control-token prefix + 512-slot rolling OOV supplement, fused bit-exact conv+residual+RMSNorm, and `--drafter auto` adaptive Copy-Spec + DFlash 2 switching in both CLI and `genesis-server`.
+  - **Homogeneous Non-Cluster PDL CUDA Graphs (`540–541` verify nodes + `C = 64` Batch Graphs)**: 1-launch 41-CTA `qwen4_commit_all_rings_kernel` (`0.01–0.04 ms` commit), fused `gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8_kernel` (`-30` nodes), 1-launch fused `qwen4_router_gemm_topk8_union_w_kernel` (`-40` nodes), 256-CTA stream-split `hc_up_mix_mxfp8_w_quant_256cta_kernel`, 2-stage `LDG.256` pipelined `W <= 8` Union NVFP4 MoE (`1,456–1,582 GB/s` cold GDDR7), Blackwell cross-CTA `__threadfence()` + `ld.global.cg` coherence across all last-CTA reductions, domain-separated SplitMix64 RNG, 2-pass exact BF16-ordinal `BlockVerify` (`TVD = 2.214e-16`, `64/64` bit-exact seeds), and cached `C = 64` forward/draft/commit CUDA graphs with overlapped metadata staging.
+  - **Hybrid `4/6`-NVFP4 + Exact `48K` MXFP8 `QMMA.SF` DFlash 2 + `--drafter auto`**: `0.508 GiB` 5-layer causal SWA-2048 DFlash 2 drafter combining Four-Over-Six NVFP4 transformer layers (unquantized FP16 activations) with an exact target-identical MXFP8 `QMMA.SF` `49,152` hot-vocab draft LM head (`+0.35 AL` vs NVFP4 head), BF16 Tensor Core `m16n8k16` SWA-2048 attention (`2.2x` faster), 7-CTA parallel `CandidateSelector` (`7.1x` faster) with exact 24-bit dyadic integer-mass categorical sampling, RAII-guarded RTX 5090 Persisting L2 Cache pinning (`10 MiB` SWA KV rings), protected control-token prefix + 512-slot rolling OOV supplement, and strict 8-gram `--drafter auto` Copy-Spec (`W <= 16`, `0.0000`-TVD) switching in both CLI and `genesis-server`.
   - **Unified Dual-Speed `genesis-server`**: Zero duplicate weight VRAM between `C = 1` graphed PDL decode and `C = 2..64` saturated-union `Qwen4BatchEngine`, `pos % 64` Host-DDR5 Radix prefix trie (`2 GiB` default), `X-Genesis-Priority: voice` preemption with exclusive stash slot, lazy 27-layer Qwen 4 Vision (`--vision`), and hardened Axum HTTP/SSE + `0600` Unix Domain Socket transport.
 
 ---

@@ -221,8 +221,8 @@ enum Commands {
         /// Drafter backend for `bench --qwen4 --spec`: `dflash2`, `auto` (DFlash2+Copy-Spec), `mtp`, `copy-spec`, or `all`.
         #[arg(long, default_value = "dflash2")]
         drafter: String,
-        /// Hot-vocab draft `lm_head` size for Qwen4 DFlash 2 (`32768`, `65536`, `98304`, or `248320`).
-        #[arg(long = "hot-vocab", default_value_t = 32_768)]
+        /// Hot-vocab draft `lm_head` size for Qwen4 DFlash 2 (`32768`, `49152`, `65536`, or `248320`).
+        #[arg(long = "hot-vocab", default_value_t = 49_152)]
         hot_vocab: usize,
         /// Disable adaptive pre-draw lookahead width (force fixed W=8 for DFlash 2).
         #[arg(long = "fixed-width", default_value_t = false)]
@@ -293,8 +293,8 @@ enum Commands {
         /// Qwen4 speculative drafter (`dflash2`, `auto`, `copy-spec`, `mtp`, or `none`).
         #[arg(long, default_value = "dflash2")]
         drafter: String,
-        /// Qwen4 DFlash 2 hot-vocab size (`32768` default, L2-resident + 512-slot dynamic supplement).
-        #[arg(long = "hot-vocab", default_value_t = 32_768)]
+        /// Qwen4 DFlash 2 hot-vocab size (`49152` default, exact target-identical MXFP8 QMMA.SF + 512-slot dynamic supplement).
+        #[arg(long = "hot-vocab", default_value_t = 49_152)]
         hot_vocab: usize,
         /// Opt-in lazy 27-layer Qwen4 Vision encoder (0 B vision VRAM when omitted!).
         #[arg(long, default_value_t = false)]
@@ -1847,8 +1847,9 @@ fn run_qwen4_spec_bench(
     cfg.dense_layout = dense_layout;
     cfg.hc_in_bf16 = hc_in_bf16;
     cfg.kv_mode = kv_mode;
+    let prefill_chunk = if include_1m { 2048 } else { 4096 };
     cfg.max_seq_len = max_seq;
-    cfg.max_batch_tokens = 4096;
+    cfg.max_batch_tokens = prefill_chunk;
 
     let tok = Qwen4Tokenizer::from_model_dir(&resolved_model_dir)?;
 
@@ -2152,7 +2153,7 @@ fn run_qwen4_spec_bench(
                 prompt_8k.extend_from_slice(&sfx);
 
                 let t_ttft = std::time::Instant::now();
-                let f8k = df.prefill_and_prime(&mut engine, &prompt_8k, 4096)?;
+                let f8k = df.prefill_and_prime(&mut engine, &prompt_8k, prefill_chunk)?;
                 let ttft_ms = t_ttft.elapsed().as_secs_f64() * 1000.0;
                 let rep8k = df.generate_from_primed(&mut engine, f8k, 1024, None, false)?;
                 let e2e_ms = ttft_ms + rep8k.wall_ms;
@@ -2309,7 +2310,7 @@ fn run_qwen4_spec_bench(
             }
             prompt_1m.extend_from_slice(&suffix_1m);
             let t_pf = std::time::Instant::now();
-            let first_tok_1m = df.prefill_and_prime(&mut engine, &prompt_1m, 4096)?;
+            let first_tok_1m = df.prefill_and_prime(&mut engine, &prompt_1m, prefill_chunk)?;
             let pf_s = t_pf.elapsed().as_secs_f64();
             let rep_1m = df.generate_from_primed(&mut engine, first_tok_1m, gen_n, None, true)?;
             println!(

@@ -1,5 +1,32 @@
 # Qwen4-GENESIS Status Log
 
+- **Phase**: **GENESIS v2 Wave 3 (Zero-Precision-Loss Roofline Sprint: Hybrid `4/6`-NVFP4 + Exact `48K` MXFP8 `QMMA.SF` DFlash 2, BF16 HMMA SWA-2048 & 7-CTA Parallel Selector, `610 -> 540` Verify Graph Compression, 1-Launch 41-CTA Ring Commit, RAII Persisting L2 Cache, & GPT-6.2 Sol Adversarial Audit Remediation) COMPLETE**
+- **Date**: 2026-12-05
+- **Foundation**: Built cleanly on Wave 2 (`5373fc7`). Strictly zero-precision-loss Tier-1 Exact (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack — zero lossy dense quantization).
+- **Shipped Wave 3 Optimizations + GPT-6.2 Sol (`xhigh`) Adversarial Audit Remediation**:
+  1. **Hybrid-Precision DFlash 2 (`qwen4_dflash2.cu`, `qwen4_dflash2.rs`, `context.rs`)**: Empirical A/B proved quantizing the draft LM head to NVFP4 lost `-0.37 AL`, while quantizing the 5 draft layers to MXFP8 lost `-0.21 AL`. Keeping Four-Over-Six NVFP4 (unquantized FP16 activations) on the 5 draft layers and switching the draft LM head to exact target-identical MXFP8 `QMMA.SF` (`49,152` default hot-vocab across engine/CLI/server) + BF16 Tensor Core `m16n8k16` SWA-2048 flash-decode (`2.2x` faster) + BF16 HMMA Split-K=4 `ac/mc_proj`/`sel_hp` (`4x` faster) + 7-CTA parallel `CandidateSelector` (`7.1x` faster) + RAII-guarded RTX 5090 Persisting L2 Cache pinning (`L2PersistWindowGuard`, `10 MiB` SWA KV rings) lifted coding throughput `573 -> 662 tok/s` (`+89 tok/s`, `+15.5%` zero-loss!).
+  2. **Target Verify Graph Compression (`610 -> 540` Nodes, `-70` Launches/Round)**: 1-launch 41-CTA `qwen4_commit_all_rings_kernel` (`commit = 0.01–0.04 ms`), fused `gdn_conv1d_verify_replay_rmsnorm_mxfp8_b8_kernel` (`-30` nodes, `s_v[2][16]` double-buffered zero-spill), 1-launch fused `qwen4_router_gemm_topk8_union_w_kernel` (`-40` nodes), 256-CTA stream-split `hc_up_mix_mxfp8_w_quant_256cta_kernel` (`100%` SM saturation), 2-stage `LDG.256` pipelined `w13` (`1,456–1,582 GB/s` cold GDDR7) + `W = 1` VE `#256` first-wave scheduling, and Blackwell cross-CTA `__threadfence()` + `ld.global.cg` coherence across all last-CTA reductions.
+  3. **Zero-Loss Copy-Spec & Exact Sampler Hardening (GPT-6.2 Sol `xhigh` Audit — All 4 Blockers + 4 Findings Closed)**:
+     - Fixed sampled adaptive-width conditioning bias (unconditional fixed `W = 8` in sampled mode; `cum_conf` adaptive width greedy-only).
+     - Replaced floating-point `u <= cdf` draw with exact 24-bit dyadic integer-mass categorical sampling (`sample_exact_u24_categorical`, `0.0000e0` TVD) + `__syncwarp(0xFFFFu)` before descriptor write.
+     - Zero-initialized padded `s_k` rows in partial-tile `q4df_causal_swa_attn_hmma_splitk_kernel` (verified with `initcheck`/`racecheck` at partial `ctx = 69`).
+     - Added `L2PersistWindowGuard` RAII teardown + `Drop for Qwen4DFlash2Drafter` synchronizing the stream, destroying CUDA graphs, resetting the stream L2 window & reservation, and only then freeing `_l2_persist_slab`.
+     - Capped verify width & EOS prefix commits by `remaining`, added `part_row_stride >= 260` validation on `hc_up_mix_256cta`, preserved exact QSA online-softmax rounding, and indexed full 8-gram keys (`copy_8grams`) for `--drafter auto` with `W = 16` `0.0000`-TVD Copy-Spec unlocked in sampled mode.
+- **Locked Stock-600.00 W Final Benchmarks (`benchmarks/bench_600w_qwen4_v2_final.txt`, `RTX 5090 Stock 600W`)**:
+  - **Cold Model Load**: **`3.20–3.64 s`**.
+  - **Auto (`--drafter auto`, `48K` MXFP8) Thinking Greedy**: **`650.9 tok/s`** (`AL = 3.86`: Struct **`868.8`**, Math **`754.0`**, Reasoning `599.8`, Code `552.5`, Prose `479.2`, `draft = 0.49–0.53 ms`, `commit = 0.03–0.04 ms`).
+  - **Direct Sampled `T = 0.6` (`0.0000`-TVD)**: **`501.7 tok/s`** (`AL = 3.13`, Math **`811.9 tok/s`**).
+  - **Native `1M` Context (`1,048,000` tok) Live DFlash 2**: **`560.7 tok/s`** (`AL = 4.40`, `verify = 7.19 ms`, `draft = 0.53 ms`, `26.61 GiB / 32 GiB` VRAM).
+  - **`R8` Copy-Spec Whole-File Edit**: **`1,381.9 tok/s` (`T = 0`)** / **`1,351.2 tok/s` (`T = 0.8`, `0.0000`-TVD)**.
+  - **`1M` Needle-in-a-Haystack (`512 -> 1,048,000` tok)**: **`12/12 PASS (100%)`**.
+  - **High-Batch `C = 64` Concurrency (`26.26 GiB`)**: DFlash 2 `W = 4 T = 0` **`4,662.1 tok/s`** | `T = 0.8` **`3,986.2 tok/s`** (`32/32` & `64/64` **100% BIT-EXACT vs `C = 1`**).
+- **Final Verification Gates (ALL PASS)**:
+  - `26/26` `.cu` files: **`0` register spills**; `RUSTFLAGS="-D warnings" cargo build --release --workspace --all-targets`: **`0` warnings**; pure-CPU tests: **`58/58` PASS**; `4x compute-sanitizer` (`synccheck`, `memcheck`, `initcheck`, `racecheck`, all 44 Phase-4 + Wave-3 kernels incl. partial KV tile `69`): **`0` errors, `0` hazards**; `64/64` rollback + `256/256` `W=1==W=4==W=8==DFlash2` (`661.6 tok/s` @ `49,152`) bit-exact; `BlockVerify TVD = 2.214e-16` (`64/64` seeds); `4/4` Phase 6A QA regressions; `12/12` `1M` NIAH; `0` PII hits; `0` stray GPU processes.
+
+---
+
+# Prior Phase Log — GENESIS v2 Wave 2
+
 - **Phase**: **GENESIS v2 Final (Zero-Precision-Loss Tier-1 Exact: 3.3–3.7s Cold Load, W=8 HMMA/MoE/GDN Verify, 32K L2 DFlash2 + `--drafter auto`, K-Tiled 1M QSA Prefill, C=64 CUDA Graphs, & Independent Adversarial QA Remediation) COMPLETE**
 - **Date**: 2026-12-05
 - **Foundation**: Built cleanly on Phase 6B (`10975b5`) + Wave 1 (`41342dd`). Strictly zero-precision-loss Tier-1 Exact (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack — opt-in 4-bit dense quantization intentionally omitted to preserve exact precision).
