@@ -20,6 +20,10 @@
   - **`R8` Copy-Spec Whole-File Edit**: **`1,381.9 tok/s` (`T = 0`)** / **`1,351.2 tok/s` (`T = 0.8`, `0.0000`-TVD)**.
   - **`1M` Needle-in-a-Haystack (`512 -> 1,048,000` tok)**: **`12/12 PASS (100%)`**.
   - **High-Batch `C = 64` Concurrency (`26.26 GiB`)**: DFlash 2 `W = 4 T = 0` **`4,662.1 tok/s`** | `T = 0.8` **`3,986.2 tok/s`** (`32/32` & `64/64` **100% BIT-EXACT vs `C = 1`**).
+- **Post-Tuning `550 W` UV/OC Verification (`benchmarks/bench_550w_uv_oc_qwen4_v2_final.txt`, `+230 MHz` V/F undervolt `3,050–3,180 MHz`, `+3,000 MHz` GDDR7 = `31.0 Gbps`, `34–42 °C`, `-50 W` vs stock)**:
+  - **Cold Load**: **`3.13–3.20 s`** | **`W = 1` Plain**: **`372.7 tok/s`** | **`C = 64` DFlash 2 (`W = 4`)**: **`5,042.6 tok/s` (`T = 0`)** / **`4,313.3 tok/s` (`T = 0.8`, `0.0000`-TVD)** (`64/64` BIT-EXACT!).
+  - **Auto Thinking Greedy**: **`683.2 tok/s`** (Struct **`909.6`**, Math **`787.9`**, Code **`577.1`**) | **Direct Greedy / Sampled**: **`556.4` / `534.6 tok/s`** (Math **`875.0`**) | **Native `1M` Live DFlash 2**: **`592.5 tok/s`** (`verify = 6.80 ms`) | **Prefill**: `4K: 31,406.9 tok/s (130.4 ms)`, `1M: 21,934.2 tok/s (47.81 s)` | **`1M` NIAH**: **`12/12 PASS`** | **`R8` Edit**: **`1,417.3` / `1,370.6 tok/s`**.
+  - **Live HTTP/SSE Three.js Showcase (Thinking OFF, `genesis serve --drafter auto`)**: `4,096` tokens (`331` lines) in `5.051 s`, `TTFT = 19.5 ms`, **`810.9 tok/s` avg**, **`1,281 tok/s` peak** (`docs/genesis_v2_omp_peak.png`).
 - **Final Verification Gates (ALL PASS)**:
   - `26/26` `.cu` files: **`0` register spills**; `RUSTFLAGS="-D warnings" cargo build --release --workspace --all-targets`: **`0` warnings**; pure-CPU tests: **`58/58` PASS**; `4x compute-sanitizer` (`synccheck`, `memcheck`, `initcheck`, `racecheck`, all 44 Phase-4 + Wave-3 kernels incl. partial KV tile `69`): **`0` errors, `0` hazards**; `64/64` rollback + `256/256` `W=1==W=4==W=8==DFlash2` (`661.6 tok/s` @ `49,152`) bit-exact; `BlockVerify TVD = 2.214e-16` (`64/64` seeds); `4/4` Phase 6A QA regressions; `12/12` `1M` NIAH; `0` PII hits; `0` stray GPU processes.
 

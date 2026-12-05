@@ -2,15 +2,34 @@
 
 **GENESIS** (`github.com/Papa-midnight-dev/genesis`) is a clean-sheet Rust + NVIDIA Blackwell (`sm_120a`) CUDA inference engine purpose-built to run **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`) at hardware roofline on a single consumer **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`, `600 W`)**.
 
-Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS v2 cold-loads in **`3.2–3.6 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.10–26.79 GiB` target + `0.508 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`, `540` verify nodes) to graphed saturated-union continuous batching (`C = 64`).
+Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS v2 cold-loads in **`3.1–3.6 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.10–26.79 GiB` target + `0.508 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`, `540` verify nodes, up to **`1,281 tok/s` live Three.js peak** / **`1,417 tok/s` R8 edit**) to graphed saturated-union continuous batching (**`5,042.6 tok/s` @ `C = 64`**).
+
+![GENESIS v2 Live Three.js OMP Showcase & Head-to-Head RTX 5090 Scorecard](docs/genesis_v2_omp_peak.png)
 
 ---
 
-## Verified GENESIS v2 Performance (RTX 5090, 32 GiB GDDR7, Stock 600.00 W)
+## Verified GENESIS v2 Performance (RTX 5090, 32 GiB GDDR7)
 
-All numbers below were measured on the locked post-QA GENESIS v2 Wave 3 release build (`NVIDIA GeForce RTX 5090, Stock 600.00 W, Driver 615.78.08`, `Layout B` MXFP8, native `fp4_e4m3_block16` QSA KV, hybrid `4/6`-NVFP4 5-layer DFlash 2 + exact target-identical MXFP8 `QMMA.SF` `49,152` hot-vocab draft LM head + L2-pinned SWA KV rings + 8-gram `--drafter auto`). Full unedited logs are saved in [`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt).
+We report **both** the unconfounded **Stock `600.00 W`** baseline ([`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt)) and the **Tuned `550 W` NVML Undervolt/OC** profile (`+230 MHz` V/F undervolt `3,050–3,180 MHz`, `+3,000 MHz` GDDR7 = `31.0 Gbps`, `34–42 °C`; [`benchmarks/bench_550w_uv_oc_qwen4_v2_final.txt`](benchmarks/bench_550w_uv_oc_qwen4_v2_final.txt)) on `Layout B` MXFP8, native `fp4_e4m3_block16` QSA KV, hybrid `4/6`-NVFP4 5-layer DFlash 2 + exact target-identical MXFP8 `QMMA.SF` `49,152` hot-vocab draft LM head + L2-pinned SWA KV rings + 8-gram `--drafter auto`.
 
-### Startup & Single-Stream (`C = 1`) Speculative / Long-Context Decode
+### Stock `600 W` vs Tuned `550 W` UV/OC Summary (Same Exact Binary, Zero Precision Loss)
+
+| Metric (`RTX 5090 32 GiB`, `Layout B`, `0.0000`-TVD) | Stock `600 W` (`P1`) | **Tuned `550 W` UV/OC (`-50 W`)** | Delta |
+|---|---:|---:|---|
+| **Cold Model Load (`Qwen4-35B-A3B-NVFP4` + `19 GiB` PLE)** | `3.20–3.64 s` | **`3.13–3.20 s`** | **`-12%` faster** |
+| **Plain `W = 1` Graphed PDL Decode (5-domain mean)** | `355.0–362.0 tok/s` | **`372.7 tok/s`** | **`+5.0%`** |
+| **Auto (`--drafter auto`) Thinking Greedy (`T = 0`, 5-domain mean)** | `650.9 tok/s` (`AL 3.86`) | **`683.2 tok/s`** (`AL 3.86`) | **`+32.3 tok/s`** (Struct **`909.6`**, Math **`787.9`**) |
+| **Auto Thinking Sampled (`T = 0.8`, `0.0000`-TVD)** | `582.7 tok/s` (`AL 3.66`) | **`614.8 tok/s`** (`AL 3.66`) | **`+32.1 tok/s`** (Struct **`873.2`**) |
+| **Direct / Non-Thinking Greedy (`T = 0`, 4-domain mean)** | `525.2 tok/s` (`AL 3.00`) | **`556.4 tok/s`** (`AL 3.00`) | **`+31.2 tok/s`** (Math **`786.4`**, Code **`557.6`**) |
+| **Direct / Non-Thinking Sampled (`T = 0.6`, `0.0000`-TVD)** | `501.7 tok/s` (`AL 3.13`) | **`534.6 tok/s`** (`AL 3.13`) | **`+32.9 tok/s`** (Math **`875.0`**) |
+| **Live Three.js Single-File HTML (`C = 1`, Thinking OFF, HTTP/SSE)** | — | **`810.9 avg / 1,281 pk tok/s`** | `4,096` toks (`331` lines) in `5.05 s`, `TTFT = 19.5 ms` |
+| **Native `1M` Context (`1,048,000` tok) Live DFlash 2** | `560.7 tok/s` (`AL 4.40`) | **`592.5 tok/s`** (`AL 4.40`) | **`+31.8 tok/s`** (`verify 6.80 ms`, `draft 0.54 ms`, `26.61 GiB`) |
+| **`R8` Ultra-Wide Copy-Spec Whole-File Edit (`T = 0` / `T = 0.8`)** | `1,381.9 / 1,351.2 tok/s` | **`1,417.3 / 1,370.6 tok/s`** | `AL = 12.75` (`0.0000`-TVD) |
+| **Cold Prefill (`4K` / `1M` `1,048,576` tok)** | `30,065 / 20,855 tok/s` | **`31,407 / 21,934 tok/s`** | **`130.4 ms` @ `4K`**, **`47.81 s` @ `1M`** |
+| **`1M` Needle-in-a-Haystack (`512 -> 1,048,000`)** | `12 / 12 PASS` | **`12 / 12 PASS`** | `100%` exact recall |
+| **High-Batch `C = 64` DFlash 2 (`W = 4`, `T = 0` / `T = 0.8`, `26.26 GiB`)** | `4,662.1 / 3,986.2 tok/s` | **`5,042.6 / 4,313.3 tok/s`** | **`+380.5 tok/s` (`+8.2%`)**, `64/64` **100% BIT-EXACT** |
+
+### Startup & Single-Stream (`C = 1`) Stock `600 W` Breakdown
 
 | Workload (`C = 1`, 256 tokens/domain) | Throughput / Latency | Mean `AL` | Notes |
 |---|---:|---:|---|
