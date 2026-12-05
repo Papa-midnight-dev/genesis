@@ -2,13 +2,15 @@
 
 **GENESIS** (`github.com/Papa-midnight-dev/genesis`) is a clean-sheet Rust + NVIDIA Blackwell (`sm_120a`) CUDA inference engine purpose-built to run **`Qwen4-35B-A3B`** (`RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2`) at hardware roofline on a single consumer **NVIDIA GeForce RTX 5090 (32 GiB GDDR7, `sm_120a`, 170 SMs, `1,792 GB/s`, `600 W`)**.
 
-Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS v2 cold-loads in **`3.1–3.6 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.10–26.79 GiB` target + `0.508 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`, `540` verify nodes, up to **`1,281 tok/s` live Three.js peak** / **`1,417 tok/s` R8 edit**) to graphed saturated-union continuous batching (**`5,042.6 tok/s` @ `C = 64`**).
+Built from line zero with zero external NVIDIA runtime libraries beyond the CUDA Driver API (`libcuda.so`), GENESIS cold-loads in **`3.1–3.6 s`**, fits the full 40-layer hybrid Gated DeltaNet + Qwen Sparse Attention (QSA) MoE model, its 5-layer DFlash 2 drafter, and a **100% VRAM-resident `1,048,576`-token (`1M`) native context cache** inside a single 32 GiB consumer GPU (`26.10–26.79 GiB` target + `0.508 GiB` DFlash 2) with **zero precision loss** (`Layout B` MXFP8, `0.0000`-TVD `BlockVerify`, `12/12` `1M` Needle-in-a-Haystack), while scaling seamlessly from single-stream ultra-low-latency PDL CUDA graphs (`C = 1`, `540` verify nodes, up to **`1,373 tok/s` live Three.js peak** / **`1,417 tok/s` R8 edit**) to graphed saturated-union continuous batching (**`5,042.6 tok/s` @ `C = 64`**).
 
-![GENESIS v2 Live Three.js OMP Showcase & Head-to-Head RTX 5090 Scorecard](docs/genesis_v2_omp_peak.png)
+![GENESIS Live Three.js OMP Showcase & Real-Time Throughput Waveform](docs/genesis_omp_peak.png)
+
+![GENESIS Single RTX 5090 Multi-Engine Benchmark Matrix](docs/genesis_x_benchmark_table_16x9.png)
 
 ---
 
-## Verified GENESIS v2 Performance (RTX 5090, 32 GiB GDDR7)
+## Verified GENESIS Performance (RTX 5090, 32 GiB GDDR7)
 
 We report **both** the unconfounded **Stock `600.00 W`** baseline ([`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt)) and the **Tuned `550 W` NVML Undervolt/OC** profile (`+230 MHz` V/F undervolt `3,050–3,180 MHz`, `+3,000 MHz` GDDR7 = `31.0 Gbps`, `34–42 °C`; [`benchmarks/bench_550w_uv_oc_qwen4_v2_final.txt`](benchmarks/bench_550w_uv_oc_qwen4_v2_final.txt)) on `Layout B` MXFP8, native `fp4_e4m3_block16` QSA KV, hybrid `4/6`-NVFP4 5-layer DFlash 2 + exact target-identical MXFP8 `QMMA.SF` `49,152` hot-vocab draft LM head + L2-pinned SWA KV rings + 8-gram `--drafter auto`.
 
@@ -22,7 +24,7 @@ We report **both** the unconfounded **Stock `600.00 W`** baseline ([`benchmarks/
 | **Auto Thinking Sampled (`T = 0.8`, `0.0000`-TVD)** | `582.7 tok/s` (`AL 3.66`) | **`614.8 tok/s`** (`AL 3.66`) | **`+32.1 tok/s`** (Struct **`873.2`**) |
 | **Direct / Non-Thinking Greedy (`T = 0`, 4-domain mean)** | `525.2 tok/s` (`AL 3.00`) | **`556.4 tok/s`** (`AL 3.00`) | **`+31.2 tok/s`** (Math **`786.4`**, Code **`557.6`**) |
 | **Direct / Non-Thinking Sampled (`T = 0.6`, `0.0000`-TVD)** | `501.7 tok/s` (`AL 3.13`) | **`534.6 tok/s`** (`AL 3.13`) | **`+32.9 tok/s`** (Math **`875.0`**) |
-| **Live Three.js Single-File HTML (`C = 1`, Thinking OFF, HTTP/SSE)** | — | **`810.9 avg / 1,281 pk tok/s`** | `4,096` toks (`331` lines) in `5.05 s`, `TTFT = 19.5 ms` |
+| **Live Three.js Single-File HTML (`C = 1`, Thinking OFF, HTTP/SSE)** | — | **`850.2 avg / 1,373 pk tok/s`** | `9,529` toks (`804` lines, complete `</html>`) in `11.21 s`, `TTFT = 19.1 ms` |
 | **Native `1M` Context (`1,048,000` tok) Live DFlash 2** | `560.7 tok/s` (`AL 4.40`) | **`592.5 tok/s`** (`AL 4.40`) | **`+31.8 tok/s`** (`verify 6.80 ms`, `draft 0.54 ms`, `26.61 GiB`) |
 | **`R8` Ultra-Wide Copy-Spec Whole-File Edit (`T = 0` / `T = 0.8`)** | `1,381.9 / 1,351.2 tok/s` | **`1,417.3 / 1,370.6 tok/s`** | `AL = 12.75` (`0.0000`-TVD) |
 | **Cold Prefill (`4K` / `1M` `1,048,576` tok)** | `30,065 / 20,855 tok/s` | **`31,407 / 21,934 tok/s`** | **`130.4 ms` @ `4K`**, **`47.81 s` @ `1M`** |
@@ -219,7 +221,7 @@ Endpoints:
 - [`crates/genesis-cuda`](crates/genesis-cuda): Raw CUDA Driver API FFI, Blackwell `sm_120a` build pipeline & 26 zero-spill CUDA kernel modules (`441` kernels), `Qwen4Engine` (`C = 1` PDL graphs + `1M` prefill), `Qwen4BatchEngine` (`C = 1..64`), `Qwen4DFlash2Drafter` (`4/6`-NVFP4 + MXFP8 batched), lazy 27-layer `Qwen4VisionEncoder`.
 - [`crates/genesis-server`](crates/genesis-server): Production Axum HTTP/SSE + `0600` UDS server, OpenAI wire protocol, dual-speed unified `Qwen4Scheduler` (`C = 1 <-> C = 2..64`, voice preemption, Radix prefix cache, lazy vision).
 - [`crates/genesis-cli`](crates/genesis-cli): `genesis` CLI (`inspect`, `verify`, `bench`, `serve`).
-- [`docs`](docs) & [`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt): Architecture specs, phase design docs, and locked 600.00 W GENESIS v2 verification log.
+- [`docs`](docs) & [`benchmarks/bench_600w_qwen4_v2_final.txt`](benchmarks/bench_600w_qwen4_v2_final.txt): Architecture specs, phase design docs, and locked 600.00 W GENESIS verification log.
 
 ---
 
